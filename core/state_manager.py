@@ -75,6 +75,7 @@ class StateManager:
         self._processed_daily: dict[str, list[str]] = {}  # 按日期持久化的"今日已处理"qid
         self._assigned_daily: dict[str, list[str]] = {}  # 按日期持久化的"今日安排"qid（每天只自动安排一次）
         self._proof_ids: set[str] = set()  # 证明题题号集合（app.py加载题库后注入）
+        self._proof_capped_ids: set[str] = set()  # 其中受每日上限/降权约束的证明题（高数证明题）
         self._load_failed = False  # 加载失败标志:True 时禁止写盘,防空状态覆盖真数据(DS审计)
         self._last_save_error: str = ""  # 最近一次保存失败原因(供UI横幅提示,DS终审2低危-D)
         self.load_state()
@@ -1011,22 +1012,33 @@ class StateManager:
     ARCHIVE_STAGE = 6  # 做对推进到该阶段 -> 归档（is_active_in_pool=False）
     TAG_PRIORITY = {"方法不会": 20, "概念模糊": 15, "审题错误": 10, "计算失误": 8, "其他": 0}
 
-    # 证明题降权参数（2026-11-26 用户反馈“每日错题证明题太多”后改硬上限）
-    # - PROOF_WEIGHT: 错题池/每日错题里证明题的优先级乘子，只影响“哪一道证明题优先”，不负责限量
-    # - PROOF_DAILY_CAP: 每日错题一批最多允许的证明题数（硬上限；1=每天最多1道）
+    # 证明题降权参数（2026-11-26 用户反馈：线代证明题可以保留，高数证明题不要太多）
+    # - PROOF_WEIGHT: 受上限约束的证明题优先级乘子，只影响“哪一道高数证明题优先”，不负责限量
+    # - PROOF_DAILY_CAP: 每日错题一批最多允许的高数证明题数（硬上限；1=每天最多1道）
     # - PROOF_WEIGHT_ENABLED: 总开关；关闭后识别和_is_proof_ids回填仍跑，只关权重/上限计算
-    # - 重点错题视图额外直接排除证明题（在app.py视图层过滤，不走权重）
+    # - 线代（以及概率论）证明题不进入 _proof_capped_ids，不降权、不占每日高数证明题配额。
+    # - 重点错题视图仍排除所有证明题（在app.py视图层过滤，不走权重）
     PROOF_WEIGHT = 0.15
     PROOF_DAILY_CAP = 1
     PROOF_WEIGHT_ENABLED = True
 
-    def set_proof_ids(self, proof_ids) -> None:
-        """注入证明题题号集合（由 app.py 加载题库后调用 is_proof_question 批量判定填充）。
+    def set_proof_ids(self, proof_ids, capped_proof_ids) -> None:
+        """注入本科目全部证明题题号，以及其中需要降权/限量的一类（高数证明题）。
+        capped_proof_ids 必须显式传入；调用方漏传会直接报错，避免静默把所有证明题都限掉。
         识别函数和集合回填始终跑，不受 PROOF_WEIGHT_ENABLED 开关影响。"""
         self._proof_ids = set(proof_ids or ())
+        _capped = set(capped_proof_ids or ())
+        _extra = _capped - self._proof_ids
+        if _extra:
+            logger.warning("set_proof_ids: capped 集合含非证明题，已忽略 %d 个: %s", len(_extra), sorted(_extra)[:5])
+        self._proof_capped_ids = _capped & self._proof_ids
 
     def is_proof_id(self, qid: str) -> bool:
         return qid in self._proof_ids
+
+    def is_capped_proof_id(self, qid: str) -> bool:
+        """是否属于受每日上限/降权约束的证明题（当前为高数证明题）。"""
+        return qid in self._proof_capped_ids
 
     @staticmethod
     def _parse_date(s: str):
@@ -1069,14 +1081,14 @@ class StateManager:
 
     def _wrong_priority(self, qid: str, today) -> float:
         """优先级分：逾期天数x10 + 错误次数x5 + 错误标签分（越高越先复习）。
-        证明题在错题池/每日错题里乘 PROOF_WEIGHT 降权（错题本视图不经过此函数，不降权）。"""
+        仅受上限约束的证明题（高数）乘 PROOF_WEIGHT 降权；线代证明题按普通错题排序。"""
         rec = self.wrong_questions.get(qid)
         if not rec:
             return 0.0
         nxt = self._due_date(rec, today)
         overdue = max(0, (today - nxt).days)
         score = overdue * 10 + rec.wrong_count * 5 + self.TAG_PRIORITY.get(rec.error_tag, 0)
-        if self.PROOF_WEIGHT_ENABLED and qid in self._proof_ids:
+        if self.PROOF_WEIGHT_ENABLED and qid in self._proof_capped_ids:
             score *= self.PROOF_WEIGHT
         return score
 
@@ -1134,8 +1146,9 @@ class StateManager:
 
         chapter_of: {qid: 章节} 映射。传入时按章节分组、轮流取题，使 target 道题覆盖尽量多考点
         （每章先各取一道，再第二轮补足；同章内仍按优先级顺序）。不传时退化为纯优先级顺序。
-        proof_used: 今日前面批次已经用掉的证明题配额；用于“再开 N 道”时保持全天硬上限。
-        每日一批最多 PROOF_DAILY_CAP 道证明题；非证明题不足时允许少于 target，不用证明题硬凑。
+        proof_used: 今日前面批次已经用掉的高数证明题配额；用于“再开 N 道”时保持全天硬上限。
+        每日一批最多 PROOF_DAILY_CAP 道高数证明题；线代/概率证明题不占配额、不降权。
+        非证明题不足时允许少于 target，不用高数证明题硬凑。
         返回 qid 列表（已去重）。到期题优先填充；不足时依次用顽固/新错题补。
         注意：启用 chapter_of 后，"考点覆盖"优先于"跨章紧急度"——不同章节的到期题按轮转次序展示，
         同章节内仍严格按到期优先级排序。这是有意 trade-off（用户要求每日错题覆盖多考点）。
@@ -1198,14 +1211,14 @@ class StateManager:
         # proof_used 允许大于 cap：兼容历史当天已经安排过多道证明题的批次，按“配额已用尽”处理，
         # 不能抛错，否则用户点“再开 N 道”会直接崩。
         proof_seen = max(0, int(proof_used or 0))
-        enforce_proof_cap = self.PROOF_WEIGHT_ENABLED and bool(self._proof_ids)
+        enforce_proof_cap = self.PROOF_WEIGHT_ENABLED and bool(self._proof_capped_ids)
         if target <= 0:
             return selected
-        # 硬上限不是“只把证明题排后”：只要当天还有配额，就先保留排序最靠前的 1 道证明题，
-        # 防止证明题因为权重低而长期饿死；后续循环再按原候选顺序补非证明题。
+        # 硬上限不是“只把高数证明题排后”：只要当天还有配额，就先保留排序最靠前的 1 道高数证明题，
+        # 防止它因为权重低而长期饿死；后续循环再按原候选顺序补其他题。线代证明题不受此限。
         if enforce_proof_cap and proof_seen < self.PROOF_DAILY_CAP:
             for qid in candidates:
-                if qid not in exclude and qid in self._proof_ids:
+                if qid not in exclude and qid in self._proof_capped_ids:
                     selected.append(qid)
                     proof_seen += 1
                     break
@@ -1214,7 +1227,7 @@ class StateManager:
         for qid in candidates:
             if qid in selected:
                 continue
-            if enforce_proof_cap and qid in self._proof_ids:
+            if enforce_proof_cap and qid in self._proof_capped_ids:
                 if proof_seen >= self.PROOF_DAILY_CAP:
                     continue
                 proof_seen += 1

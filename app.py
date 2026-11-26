@@ -379,6 +379,17 @@ def _cached_proof_ids(subject_value: str) -> frozenset:
     return frozenset(q.id for q in qs if is_proof_question(q))
 
 
+@functools.lru_cache(maxsize=8)
+def _cached_capped_proof_ids(subject_value: str) -> frozenset:
+    """缓存：需要限量/降权的高数证明题。线代、概率论证明题不进这个集合。"""
+    from core.question_utils import is_proof_question
+    qs = _cached_questions(subject_value)
+    return frozenset(
+        q.id for q in qs
+        if is_proof_question(q) and q.category == ChapterCategory.ADVANCED_MATH
+    )
+
+
 def _ids_of(seq) -> frozenset:
     """题库题号集合（按内容指纹缓存）。
 
@@ -1133,7 +1144,10 @@ with st.sidebar:
     state_mgr = StateManager(username=current_user_param, subject=active_sub)
     # 注入本科目题库里的证明题题号集合（每日错题/错题池降权用；错题本视图不经过此集合，不降权）
     try:
-        state_mgr.set_proof_ids(_cached_proof_ids(active_sub.value))
+        state_mgr.set_proof_ids(
+            _cached_proof_ids(active_sub.value),
+            _cached_capped_proof_ids(active_sub.value),
+        )
     except Exception as _e:
         import logging as _lg
         _lg.getLogger("pinpaper.app").warning("proof_ids 注入失败: %s", _e)
@@ -3648,7 +3662,7 @@ elif active_module == "📈 全科考点雷达":
 # -------------------------------------------------------------------------
 elif active_module == "📅 每日错题":
     st.markdown("### 📅 每日错题 · 艾宾浩斯抗遗忘")
-    st.caption("到期优先、逾期越久越靠前；证明题每日最多 1 道；做对间隔翻倍、做错隔天回炉。")
+    st.caption("到期优先、逾期越久越靠前；高数证明题每日最多 1 道，线代证明题正常保留；做对间隔翻倍、做错隔天回炉。")
     _q_by_id2 = {q.id: q for q in raw_questions}  # 全量题库(含真题):每日错题需展示跨书籍的真题错题,不能用当前书籍过滤后的 all_questions
     # P1-8 配额与剩余天数挂钩（纯显示，active_count 与题库求交）
     from datetime import date as _date_p18
@@ -3699,15 +3713,15 @@ elif active_module == "📅 每日错题":
         # 修复:原逻辑 select 一次就过滤,若其中有道不在加载题库就会少推(如9道)。
         _picked = []
         _excl = set(_eb_processed)
-        # 今日已经处理过的证明题也占当天配额；循环补选时每轮把已选证明题带上，避免二次调用
-        # 各自从 0 计数、一天累积出多道证明题。get_processed_today() 只返回当天记录。
-        _proof_base = sum(1 for q in _eb_processed if state_mgr.is_proof_id(q))
+        # 今日已经处理过的高数证明题也占当天配额；循环补选时每轮把已选高数证明题带上，避免二次调用
+        # 各自从 0 计数、一天累积出多道高数证明题。get_processed_today() 只返回当天记录。
+        _proof_base = sum(1 for q in _eb_processed if state_mgr.is_capped_proof_id(q))
         while len(_picked) < _EB_DAILY:
             _batch = state_mgr.select_daily_wrong(
                 target=_EB_DAILY + 1,
                 exclude_ids=_excl,
                 chapter_of=_eb_chapter_map,
-                proof_used=_proof_base + sum(1 for q in _picked if state_mgr.is_proof_id(q)),
+                proof_used=_proof_base + sum(1 for q in _picked if state_mgr.is_capped_proof_id(q)),
             )
             _batch = [q for q in _batch if q in _q_by_id2 and q not in _eb_processed and q not in _picked]
             if not _batch:
@@ -3747,9 +3761,9 @@ elif active_module == "📅 每日错题":
     st.session_state[_eb_list_key] = list(_eb_ids)
     # 再开 11 道：显式追加到今日安排（刷新后仍保留），不触发自动重新安排
     if st.button(f"➕ 今天做完了，再开 {_EB_DAILY} 道错题", use_container_width=True, key=f"eb_more_{current_subject.value}"):
-        # 追加批次也走同一套 due→stubborn→newbie + 章节轮转，并带上当天已用证明题配额；
-        # 不能再用旧的“按加入时间/错次手工排序”，否则每追加一批就可能多塞几道证明题。
-        _proof_used_today = sum(1 for q in _eb_assigned if state_mgr.is_proof_id(q))
+        # 追加批次也走同一套 due→stubborn→newbie + 章节轮转，并带上当天已用高数证明题配额；
+        # 线代证明题不占配额。不能再用旧的“按加入时间/错次手工排序”，否则每追加一批就可能多塞高数证明题。
+        _proof_used_today = sum(1 for q in _eb_assigned if state_mgr.is_capped_proof_id(q))
         _extra = state_mgr.select_daily_wrong(
             target=_EB_DAILY,
             exclude_ids=set(_eb_processed) | set(_eb_assigned),

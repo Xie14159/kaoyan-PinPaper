@@ -37,6 +37,7 @@ from core.models import (
 )
 from core.paper_engine import EngineRequest, PaperEngine
 from core.pdf_service import PDFService
+from core.question_utils import is_proof_question
 from core.ai_tutor import AITutor
 from core.state_manager import StateManager
 
@@ -205,6 +206,12 @@ class AppAPIHandler(SimpleHTTPRequestHandler):
             sub_str = query.get("subject", ["数学一"])[0]
             cur_sub = parse_subject(sub_str)
             cur_questions = loaders[cur_sub].load()
+            # 与 app.py 同一口径：线代/概率证明题不降权、不占每日高数证明题配额。
+            state_mgr.set_proof_ids(
+                {q.id for q in cur_questions if is_proof_question(q)},
+                {q.id for q in cur_questions
+                 if is_proof_question(q) and q.category == ChapterCategory.ADVANCED_MATH},
+            )
             qids = state_mgr.select_daily_wrong(target=10)
             due_count = state_mgr.get_due_wrong_count()
             q_by_id = {q.id: q for q in cur_questions}

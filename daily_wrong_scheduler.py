@@ -32,7 +32,8 @@ for _s in (sys.stdout, sys.stderr):
             pass
 
 from core.bank_loader import BankLoader  # noqa: E402
-from core.models import SubjectType  # noqa: E402
+from core.models import ChapterCategory, SubjectType  # noqa: E402
+from core.question_utils import is_proof_question  # noqa: E402
 from core.state_manager import StateManager  # noqa: E402
 
 SUBJECT = SubjectType.MATH_2  # 数二考生
@@ -85,13 +86,28 @@ def main() -> int:
         q_by_id = {q.id: q for q in questions}
 
         mgr = StateManager(username="local", subject=SUBJECT)
+        # 与 app.py 保持同一口径：全部证明题注入，只有高数证明题受限/降权；
+        # 线代证明题不占每日高数证明题配额（否则 07:00 自动安排会绕过新规则）。
+        mgr.set_proof_ids(
+            {q.id for q in questions if is_proof_question(q)},
+            {q.id for q in questions
+             if is_proof_question(q) and q.category == ChapterCategory.ADVANCED_MATH},
+        )
         if mgr.get_assigned_today():
             n = len(mgr.get_assigned_today())
             print(f"今日错题已安排（{n} 道），跳过。")
             return 0
 
         processed = mgr.get_processed_today()
-        qids = mgr.select_daily_wrong(target=TARGET, exclude_ids=processed, chapter_of=chapter_map)
+        # 今日已处理的高数证明题也占配额；虽然通常只在“今日未安排”时进来，
+        # 仍要防手动清空/前一天残留导致新批次再多塞一道高数证明。
+        proof_used = sum(1 for q in processed if mgr.is_capped_proof_id(q))
+        qids = mgr.select_daily_wrong(
+            target=TARGET,
+            exclude_ids=processed,
+            chapter_of=chapter_map,
+            proof_used=proof_used,
+        )
         if not qids:
             print("今日无可用错题（错题本为空或全部已处理），未生成安排。")
             return 0

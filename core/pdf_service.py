@@ -1114,17 +1114,19 @@ table th, table td {{
     @staticmethod
     def _find_browser() -> str | None:
         """跨平台定位 Headless 浏览器：Windows 的 Edge/Chrome，Linux（云端）的 Chromium。"""
+        # Chrome 优先：本机 Edge 的 headless 会静默退出（--dump-dom 无输出、不产出 PDF），
+        # 而 Chrome headless 正常。只有找不到 Chrome 时才回退 Edge。
         candidates = [
-            shutil.which("msedge"),
             shutil.which("chrome"),
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
             shutil.which("chromium"),
             shutil.which("chromium-browser"),
             shutil.which("google-chrome"),
             shutil.which("google-chrome-stable"),
+            shutil.which("msedge"),
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
             "/usr/bin/google-chrome",

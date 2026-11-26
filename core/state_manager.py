@@ -1011,15 +1011,13 @@ class StateManager:
     ARCHIVE_STAGE = 6  # 做对推进到该阶段 -> 归档（is_active_in_pool=False）
     TAG_PRIORITY = {"方法不会": 20, "概念模糊": 15, "审题错误": 10, "计算失误": 8, "其他": 0}
 
-    # 证明题降权参数（2026-11-11 DS终审）
-    # - PROOF_WEIGHT: 错题池/每日错题里证明题的优先级乘子（0.15=权重压到1.5折，2026-11-12二轮调低）
-    # - PROOF_DAILY_CAP: 每日错题里前N道证明题正常排序，超过此数的开始减分
-    # - PROOF_CAP_PENALTY: 超过软上限后，第3道起每道减50分（加法惩罚，不乘法叠加）
-    # - PROOF_WEIGHT_ENABLED: 总开关；关闭后识别和_is_proof_ids回填仍跑，只关权重计算
+    # 证明题降权参数（2026-11-26 用户反馈“每日错题证明题太多”后改硬上限）
+    # - PROOF_WEIGHT: 错题池/每日错题里证明题的优先级乘子，只影响“哪一道证明题优先”，不负责限量
+    # - PROOF_DAILY_CAP: 每日错题一批最多允许的证明题数（硬上限；1=每天最多1道）
+    # - PROOF_WEIGHT_ENABLED: 总开关；关闭后识别和_is_proof_ids回填仍跑，只关权重/上限计算
     # - 重点错题视图额外直接排除证明题（在app.py视图层过滤，不走权重）
     PROOF_WEIGHT = 0.15
-    PROOF_DAILY_CAP = 2
-    PROOF_CAP_PENALTY = 50
+    PROOF_DAILY_CAP = 1
     PROOF_WEIGHT_ENABLED = True
 
     def set_proof_ids(self, proof_ids) -> None:
@@ -1130,12 +1128,15 @@ class StateManager:
         max_new: int = 3,  # 保留参数（兼容调用方）；新错题补足实际以"剩余缺口"为准，不足 target 时才启用
         exclude_ids: set | None = None,
         chapter_of: dict | None = None,
+        proof_used: int = 0,
     ) -> list:
         """艾宾浩斯选题 + 考点轮转：到期优先 -> 顽固题补足(上限) -> 新错题补足(上限) -> 不硬凑。
 
         chapter_of: {qid: 章节} 映射。传入时按章节分组、轮流取题，使 target 道题覆盖尽量多考点
         （每章先各取一道，再第二轮补足；同章内仍按优先级顺序）。不传时退化为纯优先级顺序。
-        返回 qid 列表（已去重）。到期题填满 target；不足时依次用顽固/新错题补。
+        proof_used: 今日前面批次已经用掉的证明题配额；用于“再开 N 道”时保持全天硬上限。
+        每日一批最多 PROOF_DAILY_CAP 道证明题；非证明题不足时允许少于 target，不用证明题硬凑。
+        返回 qid 列表（已去重）。到期题优先填充；不足时依次用顽固/新错题补。
         注意：启用 chapter_of 后，"考点覆盖"优先于"跨章紧急度"——不同章节的到期题按轮转次序展示，
         同章节内仍严格按到期优先级排序。这是有意 trade-off（用户要求每日错题覆盖多考点）。
         """
@@ -1158,24 +1159,10 @@ class StateManager:
             elif rec.review_stage == 0 and not rec.last_reviewed_at:
                 newbie.append(qid)
         due.sort(key=lambda q: (-self._wrong_priority(q, today),
-                                self._parse_date(self.wrong_questions[q].added_at) or today))
-        # 证明题软上限：前 PROOF_DAILY_CAP 道证明题正常排序，第 cap+1 道起每道减 PROOF_CAP_PENALTY 分。
-        # 加法惩罚而非乘法叠加，避免逾期很久的证明题被饿死永不进卷。
-        if self.PROOF_WEIGHT_ENABLED and self._proof_ids:
-            proof_seen = 0
-            proof_penalty: dict[str, int] = {}
-            for q in due:
-                if q in self._proof_ids:
-                    proof_seen += 1
-                    if proof_seen > self.PROOF_DAILY_CAP:
-                        proof_penalty[q] = self.PROOF_CAP_PENALTY
-            if proof_penalty:
-                due.sort(key=lambda q: (
-                    -(self._wrong_priority(q, today) - proof_penalty.get(q, 0)),
-                    self._parse_date(self.wrong_questions[q].added_at) or today,
-                ))
-        stubborn.sort(key=lambda q: -self.wrong_questions[q].wrong_count)
-        newbie.sort(key=lambda q: self._parse_date(self.wrong_questions[q].added_at) or today)
+                                self._parse_date(self.wrong_questions[q].added_at) or today,
+                                q))
+        stubborn.sort(key=lambda q: (-self.wrong_questions[q].wrong_count, q))
+        newbie.sort(key=lambda q: (self._parse_date(self.wrong_questions[q].added_at) or today, q))
 
         def _rotate(pool: list, limit: int, skip: set) -> list:
             """按章节轮流取题：每章先取队首（同章内保持传入的优先级顺序），再循环补足，覆盖考点最大化。"""
@@ -1199,24 +1186,41 @@ class StateManager:
                     break
             return picked
 
-        # due/stubborn/newbie 三池互斥（if/elif/elif），选中集内不可能混入对方池的题，
-        # 补足上限直接用 max_stubborn / max_new 即可。
-        # 1) 到期题：考点轮转填满 target（每章先取一道，再循环补足）
-        selected = _rotate(due, target, exclude)
-        seen = set(selected)
-        # 2) 顽固题补足（上限 max_stubborn，考点轮转）
-        for qid in _rotate(stubborn, min(target - len(selected), max_stubborn), seen | exclude):
+        # 候选顺序完全沿用原来的“到期池 -> 顽固题池 -> 新错题池 + 章节轮转”顺序。
+        # 先把候选展开成序列，再按证明题硬上限过滤；比“先选满 target 再删证明题”更稳：
+        # 不会因为二次补选而打乱章节轮转的取题指针，也不会把证明题从后面的池子里漏回来。
+        due_ranked = _rotate(due, len(due), exclude)
+        stubborn_ranked = _rotate(stubborn, min(len(stubborn), max_stubborn), exclude)
+        newbie_ranked = _rotate(newbie, len(newbie), exclude)
+        candidates = due_ranked + stubborn_ranked + newbie_ranked
+
+        selected: list[str] = []
+        # proof_used 允许大于 cap：兼容历史当天已经安排过多道证明题的批次，按“配额已用尽”处理，
+        # 不能抛错，否则用户点“再开 N 道”会直接崩。
+        proof_seen = max(0, int(proof_used or 0))
+        enforce_proof_cap = self.PROOF_WEIGHT_ENABLED and bool(self._proof_ids)
+        if target <= 0:
+            return selected
+        # 硬上限不是“只把证明题排后”：只要当天还有配额，就先保留排序最靠前的 1 道证明题，
+        # 防止证明题因为权重低而长期饿死；后续循环再按原候选顺序补非证明题。
+        if enforce_proof_cap and proof_seen < self.PROOF_DAILY_CAP:
+            for qid in candidates:
+                if qid not in exclude and qid in self._proof_ids:
+                    selected.append(qid)
+                    proof_seen += 1
+                    break
+        if len(selected) >= target:
+            return selected
+        for qid in candidates:
+            if qid in selected:
+                continue
+            if enforce_proof_cap and qid in self._proof_ids:
+                if proof_seen >= self.PROOF_DAILY_CAP:
+                    continue
+                proof_seen += 1
+            selected.append(qid)
             if len(selected) >= target:
                 break
-            selected.append(qid)
-            seen.add(qid)
-        # 3) 新错题补足（上限=剩余缺口：错题本初期全是"从未复习的新题"时，到期/顽固池为空，
-        #    若沿用固定 max_new=3 每天只能推 3 道，凑不满 target；改为补足缺口，池空自然停止）
-        for qid in _rotate(newbie, target - len(selected), seen | exclude):
-            if len(selected) >= target:
-                break
-            selected.append(qid)
-            seen.add(qid)
         return selected
 
     def finish_daily_review(self, question_id: str, correct: bool, today=None) -> bool:

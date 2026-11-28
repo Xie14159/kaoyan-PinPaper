@@ -274,6 +274,23 @@ class PDFService:
         opt_items = "".join(f'<div class="opt-item">{PDFService.format_math_text(opt)}</div>' for opt in options)
         return f'<div class="options-grid" style="{grid_style}">{opt_items}</div>'
 
+    # 打印版（做题本 / 紧凑版 / 详细解析版）统一题序：选择 → 填空 → 解答，组内保持传入顺序。
+    # 三版必须共用同一顺序，否则做题本按题型重排、解析版按原顺序编号时，
+    # 同一题号在不同 PDF 里指向不同题目（每日错题这类混合题型订单必然踩到）。
+    _PRINT_TYPE_ORDER = {"选择题": 0, "填空题": 1, "解答题": 2}
+
+    @classmethod
+    def order_questions_for_print(cls, questions: list) -> list:
+        """单一题序真源：sorted 稳定排序，同题型内保持原顺序，未知/缺失题型排最后。"""
+        def _type_rank(q) -> int:
+            _t = getattr(q, "question_type", None)
+            if _t is None:  # 题库字段为 None 的脏数据：显式归到末尾，不静默混排
+                return 3
+            _val = getattr(_t, "value", _t)  # QuestionType 枚举 → 中文值；裸字符串原样
+            return cls._PRINT_TYPE_ORDER.get(_val, 3)
+
+        return sorted(list(questions), key=_type_rank)
+
     @staticmethod
     def format_stem_html(q_idx: int, q) -> str:
         """题干 HTML：有原卷裁图(stem_img)时直接嵌图，否则走文字格式化。
@@ -499,10 +516,13 @@ table th {
     # =========================================================================
     def _build_real_exam_html(self, paper: PaperItem) -> str:
         sub_cn, _ = self._get_subject_info(paper.subject)
-        
-        choices = [q for q in paper.questions if q.question_type == QuestionType.CHOICE]
-        fills = [q for q in paper.questions if q.question_type == QuestionType.FILL_BLANK]
-        solutions = [q for q in paper.questions if q.question_type == QuestionType.SOLUTION]
+
+        # 整卷真题与解析版共用同一题序真源：卷面本就是"选择→填空→解答"，
+        # 稳定排序对已分组输入是恒等变换；对乱序拼卷则保证题号与答案版一致。
+        _print_qs = self.order_questions_for_print(paper.questions)
+        choices = [q for q in _print_qs if q.question_type == QuestionType.CHOICE]
+        fills = [q for q in _print_qs if q.question_type == QuestionType.FILL_BLANK]
+        solutions = [q for q in _print_qs if q.question_type == QuestionType.SOLUTION]
 
         blocks: list[str] = []
         q_idx = 1
@@ -573,10 +593,11 @@ table th {
     # =========================================================================
     def _build_workbook_html(self, paper: PaperItem) -> str:
         sub_cn, _ = self._get_subject_info(paper.subject)
-        
-        choices = [q for q in paper.questions if q.question_type == QuestionType.CHOICE]
-        fills = [q for q in paper.questions if q.question_type == QuestionType.FILL_BLANK]
-        solutions = [q for q in paper.questions if q.question_type == QuestionType.SOLUTION]
+
+        _print_qs = self.order_questions_for_print(paper.questions)  # 统一题序（与解析版/紧凑版一致）
+        choices = [q for q in _print_qs if q.question_type == QuestionType.CHOICE]
+        fills = [q for q in _print_qs if q.question_type == QuestionType.FILL_BLANK]
+        solutions = [q for q in _print_qs if q.question_type == QuestionType.SOLUTION]
 
         blocks: list[str] = []
         q_idx = 1
@@ -678,7 +699,7 @@ table th {
         q_idx = 1
         prev_cat = None
         prev_type = None
-        for q in paper.questions:
+        for q in self.order_questions_for_print(paper.questions):  # 与做题本/解析版同一题序
             cat = getattr(q, "category", None)
             cat_cn = cat_names.get(cat, "其他")
             t_title = type_titles.get(q.question_type, "题目")
@@ -962,7 +983,9 @@ table th, table td {{
         sub_cn, _ = self._get_subject_info(paper.subject)
 
         blocks: list[str] = []
-        for idx, q in enumerate(paper.questions, start=1):
+        # 解析版与做题本共用同一题序：选择题 1..n → 填空题接着 → 解答题接着，
+        # 保证纸上"第 N 题"和答案里的"第 N 条"是同一道题。
+        for idx, q in enumerate(self.order_questions_for_print(paper.questions), start=1):
             stem_html = self.format_stem_html(idx, q)
             meta_row = self._build_meta_row(q)
             options_html = ("" if getattr(q, "stem_img", "") else self._render_options_grid(q.options)) if q.options else ""

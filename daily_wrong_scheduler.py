@@ -79,6 +79,7 @@ def _precache_solutions(questions) -> None:
 
 
 def main() -> int:
+    no_precache = "--no-precache" in sys.argv
     try:
         loader = BankLoader(subject=SUBJECT)
         questions = loader.load()
@@ -119,6 +120,10 @@ def main() -> int:
             print(f"  {q}  [{chapter_map.get(q, '')}]")
 
         # 安排的同时预生成 AI 名师解析并缓存（做题/下载解析时秒出，不等生成）
+        # --no-precache：每日答案 PDF 任务使用（880 题走官方解析册，避免无谓 AI 调用与污染）
+        if no_precache:
+            print("已指定 --no-precache，跳过 AI 预缓存（880 题由官方解析册兜底）。")
+            return 0
         _assigned_qs = [q_by_id[q] for q in qids if q in q_by_id]
         _precache_solutions(_assigned_qs)
         return 0

@@ -269,7 +269,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 1.5 考研倒计时（右上角 Deploy 左侧，每次加载自动按当天更新）
+# 1.5 考研倒计时（侧边栏顶部原生 metric；右上角浮动胶囊已移除）
 # =========================================================================
 _EXAM_DATE = datetime.date(2026, 12, 19)
 _EXAM_DELTA = (_EXAM_DATE - datetime.date.today()).days
@@ -282,45 +282,8 @@ elif _EXAM_DELTA == 0:
 else:
     _CD_MAIN = "考研已结束"
     _CD_NUM = "感谢坚持"
-st.markdown(
-    f"""
-<style>
-#kaoyan-countdown {{
-    position: fixed; top: 12px; right: 200px; z-index: 10000;
-    display: flex; align-items: center; gap: 8px;
-    background: linear-gradient(135deg, #EAF1FC 0%, #D7E4F8 100%);
-    color: #1F4E79;
-    border: 1px solid rgba(31, 78, 121, 0.22);
-    border-radius: 999px;
-    padding: 5px 14px 6px;
-    box-shadow: 0 2px 8px rgba(31, 78, 121, 0.14);
-    font-family: 'Microsoft YaHei', 'PingFang SC', sans-serif;
-    white-space: nowrap;
-    pointer-events: none; user-select: none;
-}}
-@keyframes kyd-fadein {{ to {{ opacity: 1; }} }}
-@media (max-width: 1200px) {{
-    #kaoyan-countdown {{ right: 150px; }}
-}}
-#kaoyan-countdown .kc-ico {{ display: flex; }}
-#kaoyan-countdown .kc-main {{
-    font-size: 11.5px; color: #4A6FA5; letter-spacing: 0.6px;
-}}
-#kaoyan-countdown .kc-num {{
-    font-size: 16px; font-weight: 700; color: #1F4E79; line-height: 1.1;
-}}
-</style>
-<div id="kaoyan-countdown">
-  <svg class="kc-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#3B5BA9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-  <span class="kc-main">{_CD_MAIN}</span>
-  <span class="kc-num">{_CD_NUM}</span>
-</div>
-""",
-    unsafe_allow_html=True,
-)
 
-# 1.6 双保险：侧边栏顶部原生倒计时（部分嵌入式 webview 对 st.markdown 注入的
-#     fixed 元素渲染不稳定，原生 metric 组件任何浏览器 100% 可见）
+# 1.6 侧边栏顶部原生倒计时（原生 metric 组件在任何浏览器都可见）
 st.sidebar.metric(_CD_MAIN, _CD_NUM)
 
 # 1.7 滚动性能：主区域内离屏元素跳过布局与绘制
@@ -584,12 +547,33 @@ _eb_pdf_threads: dict = {}  # (sig, edition) -> thread，进程级防重复启�
 _eb_pdf_threads_lock = threading.Lock()  # 保护 _eb_pdf_threads 的并发读写
 
 
+# 排版版本：题号对齐修复后，旧缓存 PDF 会与新代码产出的题序不一致，
+# 文件名带版本号让旧缓存自动失配（旧文件随后台清理逻辑回收），避免用户拿到旧错版 PDF。
+_EB_PDF_LAYOUT_VER = "L2"
+
+
+def _eb_cache_key(sig: str) -> str:
+    return f"{sig}__{_EB_PDF_LAYOUT_VER}"
+
+
 def _eb_pdf_file(sig: str, edition: str) -> Path:
-    return _EB_PDF_DIR / f"{sig}_{edition}.pdf"
+    return _EB_PDF_DIR / f"{_eb_cache_key(sig)}_{edition}.pdf"
 
 
 def _eb_pdf_err_file(sig: str, edition: str) -> Path:
-    return _EB_PDF_DIR / f"{sig}_{edition}.err"
+    return _EB_PDF_DIR / f"{_eb_cache_key(sig)}_{edition}.err"
+
+
+# sig 族白名单：带这些前缀的 sig 各自独立成族；其余（每日错题/错题拼卷纯 md5）归默认族 ""。
+# 用白名单前缀判定而非 split 首段，避免未来出现 rvdue_v2_<md5> 等多段前缀时被截断误判（DS 二轮 P1-1）。
+_EB_SIG_FAMILIES = ("rvdue",)
+
+
+def _eb_sig_family(sig: str) -> str:
+    for _p in _EB_SIG_FAMILIES:
+        if sig.startswith(_p + "_"):
+            return _p
+    return ""
 
 
 def _gen_eb_pdf_worker(sig, q_items, paper_id, title, subject_str, edition_str) -> None:
@@ -602,13 +586,41 @@ def _gen_eb_pdf_worker(sig, q_items, paper_id, title, subject_str, edition_str) 
                                mode=PaperMode.FULL_10_6_6, questions=list(q_items))
         pdf = PDFService().render_pdf_bytes(paper_item, edition=ed)
         target = _eb_pdf_file(sig, edition_str)
-        tmp = target.with_suffix(".pdf.tmp")
+        # 用字符串拼接而不是 with_suffix：edition 若将来出现点号（如 a4.v2），with_suffix 会替换错段
+        tmp = target.parent / (target.name + ".tmp")
         tmp.write_bytes(pdf)
         tmp.replace(target)
-        for f in _EB_PDF_DIR.glob(f"*_{edition_str}.pdf"):
-            if f.name != target.name:
-                # 竞态保护：存在同名 .tmp 说明该 sig 正在生成，跳过删除
-                if f.with_suffix(".pdf.tmp").exists():
+        # 只清理同一 sig 族的旧文件：每日错题/错题拼卷 sig 无下划线（族=""，保持历史全局互清），
+        # 到期真题 rvdue_ 前缀独立成族，避免多入口共用缓存目录时互相删除对方 PDF（DS 一轮 P1-1）。
+        _fam = _eb_sig_family(sig)
+        _suffix = "_" + edition_str + ".pdf"
+        # 清理与"该 sig 是否仍活跃"在同一把锁下判定：跳过线程字典中仍存在的 (old_sig, edition) 键，
+        # 避免删掉另一面板刚 replace 完成、尚未从线程字典清理的有效 PDF（DS 二轮 P1-2）。
+        with _eb_pdf_threads_lock:
+            for f in _EB_PDF_DIR.glob(f"*_{edition_str}.pdf"):
+                if f.name == target.name:
+                    continue
+                if not f.name.endswith(_suffix):
+                    continue
+                _old_sig = f.name[: -len(_suffix)]
+                # 文件名形如 <sig>__<排版版本>_<edition>.pdf：还原真实 sig 后，
+                # 族判定与"仍活跃"判定才与 _eb_pdf_threads 的键一致（旧版无版本段也兼容）。
+                _ver_tail = "__" + _EB_PDF_LAYOUT_VER
+                if _old_sig.endswith(_ver_tail):
+                    _old_sig = _old_sig[: -len(_ver_tail)]
+                if _eb_sig_family(_old_sig) != _fam:
+                    continue
+                # 只跳过"仍在生成"的线程：线程跑完但尚未从字典 pop 的键不应阻挡旧文件回收，
+                # 否则旧版 PDF 会长期滞留（DS/Claude 一轮共同指出）。
+                # 键是 (纯 sig, edition)：当前 (sig, edition) 正是运行本函数的线程自己，
+                # 它已完成 tmp.replace(target)，删同键的旧文件名是安全的；
+                # 其它 edition 的同 sig 线程仍按 is_alive 保护（DS 二轮确认该分支等价写法）。
+                if (_old_sig, edition_str) != (sig, edition_str):
+                    _live = _eb_pdf_threads.get((_old_sig, edition_str))
+                    if _live is not None and _live.is_alive():
+                        continue
+                # 竞态保护：存在同名 .tmp 说明该 sig 正在生成，跳过删除（字符串拼接，避免 edition 含点）
+                if (f.parent / (f.name + ".tmp")).exists():
                     continue
                 try:
                     f.unlink()
@@ -650,119 +662,130 @@ def _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, edition_str) -> b
 
 @st.fragment(run_every=5.0)
 def render_eb_pdf_panel(sig: str, qs, paper_id: str, subject_str: str,
-                        user_api_key: str, missing_qs, ai_ready_key: str) -> None:
+                        user_api_key: str, missing_qs=None, ai_ready_key: str = "",
+                        title: str | None = None,
+                        editions: tuple[str, ...] = (
+                            PDFEdition.WORKBOOK_A4.value,
+                            PDFEdition.COMPACT_A4.value,
+                            PDFEdition.SOLUTION.value,
+                        )) -> None:
     """每日错题 PDF 面板：A4 做题本常驻一键下载；详细解析版（AI 补全后）同样异步生成。
-    文件就绪 → 下载按钮；生成中 → 提示可先做题；失败 → 错误 + 重试。"""
-    title = f"今日错题复习 · {subject_str} · 共 {len(qs)} 题"
+    文件就绪 → 下载按钮；生成中 → 提示可先做题；失败 → 错误 + 重试。
+    title 可由其它模块（如复盘·到期真题）传入自定义 PDF 内标题；缺省沿用每日错题标题。"""
+    title = title or f"今日错题复习 · {subject_str} · 共 {len(qs)} 题"
     wb_ed = PDFEdition.WORKBOOK_A4.value
     sol_ed = PDFEdition.SOLUTION.value
+    cmp_ed = PDFEdition.COMPACT_A4.value
     q_items = list(qs)
+    _editions = set(editions)
 
     # ① A4 做题本
-    if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, wb_ed):
-        st.download_button(
-            "📝 下载 A4 做题本", data=_eb_pdf_file(sig, wb_ed).read_bytes(),
-            file_name=f"{paper_id}_A4做题本.pdf", mime="application/pdf",
-            use_container_width=True, key=f"eb_down_wb_{sig}",
-        )
-    elif _eb_pdf_err_file(sig, wb_ed).exists():
-        _msg = _eb_pdf_err_file(sig, wb_ed).read_text(encoding="utf-8")[:200]
-        st.error(f"A4 做题本生成失败：{_msg}")
-        if st.button("🔄 重试生成 A4 做题本", use_container_width=True, key=f"eb_retry_wb_{sig}"):
-            try:
-                _eb_pdf_err_file(sig, wb_ed).unlink()
-            except Exception:
-                pass
-            _eb_pdf_threads.pop((sig, wb_ed), None)
-            st.rerun(scope="fragment")
-    else:
-        st.caption("⏳ A4 做题本生成中…（可先做题，生成完自动出现下载按钮）")
-
-    # ①b 紧凑版 A4 打印（含题库题号）：一页多题省纸（2026-10-26 新增，DS+Claude 评审通过）
-    cmp_ed = PDFEdition.COMPACT_A4.value
-    if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, cmp_ed):
-        st.download_button(
-            "🖨️ 紧凑版 A4 打印（含题号）", data=_eb_pdf_file(sig, cmp_ed).read_bytes(),
-            file_name=f"{paper_id}_紧凑版打印.pdf", mime="application/pdf",
-            use_container_width=True, key=f"eb_down_cmp_{sig}",
-            help="一页多题省纸 · 题头含题库题号 ID，打印后可直接做题、回系统对答案定位。",
-        )
-    elif _eb_pdf_err_file(sig, cmp_ed).exists():
-        _msg2 = _eb_pdf_err_file(sig, cmp_ed).read_text(encoding="utf-8")[:200]
-        st.error(f"紧凑版生成失败：{_msg2}")
-        if st.button("🔄 重试生成紧凑版", use_container_width=True, key=f"eb_retry_cmp_{sig}"):
-            try:
-                _eb_pdf_err_file(sig, cmp_ed).unlink()
-            except Exception:
-                pass
-            _eb_pdf_threads.pop((sig, cmp_ed), None)
-            st.rerun(scope="fragment")
-    else:
-        st.caption("⏳ 紧凑版生成中…（可先做题，生成完自动出现下载按钮）")
-
-    # ② 详细解析版：缺解析且未补全 → 面板内触发 AI 补全；否则异步生成 PDF
-    ai_ready = st.session_state.get(ai_ready_key)
-    if missing_qs and not ai_ready:
-        if user_api_key:
-            if st.button(
-                "📑 下载详细解析版（AI 补全解析）", use_container_width=True,
-                key=f"eb_sol_ai_{sig}",
-                help="点击后 AI 名师补齐缺失答案解析（有缓存直接复用），完成后自动出下载按钮。",
-            ):
-                _bar_eb = st.progress(0.0, text=f"AI 名师正在生成 {len(missing_qs)} 道题的答案解析...")
-                def _cb_eb(done, total, qid, status):
-                    if status == "generated":
-                        _bar_eb.progress(done / total, text=f"AI 名师正在生成答案解析 ({done}/{total})：{qid}")
-                    elif status == "cached":
-                        _bar_eb.progress(done / total, text=f"复用已有 AI 解析缓存 ({done}/{total})...")
-                    elif isinstance(status, str) and status.startswith("pdf_detail:"):
-                        _bar_eb.progress(done / total, text=f"AI 解题失败，正在扫描解析 PDF 定位答案 ({done}/{total})：{qid}（{status[12:]}）")
-                    elif status == "pdf":
-                        _bar_eb.progress(done / total, text=f"AI 解题失败，正在扫描解析 PDF 定位答案 ({done}/{total})：{qid}")
-                    elif status == "reviewing":
-                        _bar_eb.progress(done / total, text=f"AI 阅卷专家正在独立审核答案 ({done}/{total})：{qid}")
-                    elif status == "failed":
-                        _bar_eb.progress(done / total, text=f"AI 解题失败且扫描版未命中 ({done}/{total})：{qid}")
-                    elif status == "review_failed":
-                        _bar_eb.progress(done / total, text=f"AI 审核失败，已标记未审核 ({done}/{total})：{qid}")
-                try:
-                    # (DS终审14中危-1)传 missing_qs 而非全量 qs:ensure_solutions 内部
-                    # missing 与面板 missing_qs 严格同源,gen+cached 与 len(missing_qs) 才可比
-                    _gen_cnt, _cached_cnt = ensure_solutions(
-                        missing_qs,
-                        _build_solution_tutor(user_api_key, user_api_url, user_model_name),
-                        progress_cb=_cb_eb,
-                    )
-                except Exception:
-                    _gen_cnt, _cached_cnt = 0, 0
-                # (DS终审13中危-1)部分失败时不得置"已就绪":PDF不残缺,提示可重试
-                if _gen_cnt + _cached_cnt >= len(missing_qs):
-                    st.session_state[ai_ready_key] = True
-                else:
-                    st.session_state[ai_ready_key] = False
-                    st.warning(f"AI 补全完成 {_gen_cnt + _cached_cnt}/{len(missing_qs)} 道，其余生成失败，可再次点击重试。")
-                st.rerun(scope="fragment")
-        else:
-            st.info("未配置 API Key，AI 名师暂不可用。")
-    else:
-        if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, sol_ed):
+    if wb_ed in _editions:
+        if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, wb_ed):
             st.download_button(
-                "📑 下载详细解析版", data=_eb_pdf_file(sig, sol_ed).read_bytes(),
-                file_name=f"{paper_id}_详细解析.pdf", mime="application/pdf",
-                use_container_width=True, key=f"eb_down_sol_{sig}",
+                "📝 下载 A4 做题本", data=_eb_pdf_file(sig, wb_ed).read_bytes(),
+                file_name=f"{paper_id}_A4做题本.pdf", mime="application/pdf",
+                use_container_width=True, key=f"eb_down_wb_{sig}",
             )
-        elif _eb_pdf_err_file(sig, sol_ed).exists():
-            _msg = _eb_pdf_err_file(sig, sol_ed).read_text(encoding="utf-8")[:200]
-            st.error(f"详细解析版生成失败：{_msg}")
-            if st.button("🔄 重试生成详细解析版", use_container_width=True, key=f"eb_retry_sol_{sig}"):
+        elif _eb_pdf_err_file(sig, wb_ed).exists():
+            _msg = _eb_pdf_err_file(sig, wb_ed).read_text(encoding="utf-8")[:200]
+            st.error(f"A4 做题本生成失败：{_msg}")
+            if st.button("🔄 重试生成 A4 做题本", use_container_width=True, key=f"eb_retry_wb_{sig}"):
                 try:
-                    _eb_pdf_err_file(sig, sol_ed).unlink()
+                    _eb_pdf_err_file(sig, wb_ed).unlink()
                 except Exception:
                     pass
-                _eb_pdf_threads.pop((sig, sol_ed), None)
+                _eb_pdf_threads.pop((sig, wb_ed), None)
                 st.rerun(scope="fragment")
         else:
-            st.caption("⏳ 详细解析版生成中…（生成完自动出现下载按钮）")
+            st.caption("⏳ A4 做题本生成中…（可先做题，生成完自动出现下载按钮）")
+
+    # ①b 紧凑版 A4 打印（含题库题号）：一页多题省纸（2026-10-26 新增，DS+Claude 评审通过）
+    if cmp_ed in _editions:
+        if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, cmp_ed):
+            st.download_button(
+                "🖨️ 紧凑版 A4 打印（含题号）", data=_eb_pdf_file(sig, cmp_ed).read_bytes(),
+                file_name=f"{paper_id}_紧凑版打印.pdf", mime="application/pdf",
+                use_container_width=True, key=f"eb_down_cmp_{sig}",
+                help="一页多题省纸 · 题头含题库题号 ID，打印后可直接做题、回系统对答案定位。",
+            )
+        elif _eb_pdf_err_file(sig, cmp_ed).exists():
+            _msg2 = _eb_pdf_err_file(sig, cmp_ed).read_text(encoding="utf-8")[:200]
+            st.error(f"紧凑版生成失败：{_msg2}")
+            if st.button("🔄 重试生成紧凑版", use_container_width=True, key=f"eb_retry_cmp_{sig}"):
+                try:
+                    _eb_pdf_err_file(sig, cmp_ed).unlink()
+                except Exception:
+                    pass
+                _eb_pdf_threads.pop((sig, cmp_ed), None)
+                st.rerun(scope="fragment")
+        else:
+            st.caption("⏳ 紧凑版生成中…（可先做题，生成完自动出现下载按钮）")
+
+    # ② 详细解析版：缺解析且未补全 → 面板内触发 AI 补全；否则异步生成 PDF
+    if sol_ed in _editions:
+        ai_ready = st.session_state.get(ai_ready_key)
+        if missing_qs and not ai_ready:
+            if user_api_key:
+                if st.button(
+                    "📑 下载详细解析版（AI 补全解析）", use_container_width=True,
+                    key=f"eb_sol_ai_{sig}",
+                    help="点击后 AI 名师补齐缺失答案解析（有缓存直接复用），完成后自动出下载按钮。",
+                ):
+                    _bar_eb = st.progress(0.0, text=f"AI 名师正在生成 {len(missing_qs)} 道题的答案解析...")
+                    def _cb_eb(done, total, qid, status):
+                        if status == "generated":
+                            _bar_eb.progress(done / total, text=f"AI 名师正在生成答案解析 ({done}/{total})：{qid}")
+                        elif status == "cached":
+                            _bar_eb.progress(done / total, text=f"复用已有 AI 解析缓存 ({done}/{total})...")
+                        elif isinstance(status, str) and status.startswith("pdf_detail:"):
+                            _bar_eb.progress(done / total, text=f"AI 解题失败，正在扫描解析 PDF 定位答案 ({done}/{total})：{qid}（{status[12:]}）")
+                        elif status == "pdf":
+                            _bar_eb.progress(done / total, text=f"AI 解题失败，正在扫描解析 PDF 定位答案 ({done}/{total})：{qid}")
+                        elif status == "reviewing":
+                            _bar_eb.progress(done / total, text=f"AI 阅卷专家正在独立审核答案 ({done}/{total})：{qid}")
+                        elif status == "failed":
+                            _bar_eb.progress(done / total, text=f"AI 解题失败且扫描版未命中 ({done}/{total})：{qid}")
+                        elif status == "review_failed":
+                            _bar_eb.progress(done / total, text=f"AI 审核失败，已标记未审核 ({done}/{total})：{qid}")
+                    try:
+                        # (DS终审14中危-1)传 missing_qs 而非全量 qs:ensure_solutions 内部
+                        # missing 与面板 missing_qs 严格同源,gen+cached 与 len(missing_qs) 才可比
+                        _gen_cnt, _cached_cnt = ensure_solutions(
+                            missing_qs,
+                            _build_solution_tutor(user_api_key, user_api_url, user_model_name),
+                            progress_cb=_cb_eb,
+                        )
+                    except Exception:
+                        _gen_cnt, _cached_cnt = 0, 0
+                    # (DS终审13中危-1)部分失败时不得置"已就绪":PDF不残缺,提示可重试
+                    if _gen_cnt + _cached_cnt >= len(missing_qs):
+                        st.session_state[ai_ready_key] = True
+                    else:
+                        st.session_state[ai_ready_key] = False
+                        st.warning(f"AI 补全完成 {_gen_cnt + _cached_cnt}/{len(missing_qs)} 道，其余生成失败，可再次点击重试。")
+                    st.rerun(scope="fragment")
+            else:
+                st.info("未配置 API Key，AI 名师暂不可用。")
+        else:
+            if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, sol_ed):
+                st.download_button(
+                    "📑 下载详细解析版", data=_eb_pdf_file(sig, sol_ed).read_bytes(),
+                    file_name=f"{paper_id}_详细解析.pdf", mime="application/pdf",
+                    use_container_width=True, key=f"eb_down_sol_{sig}",
+                )
+            elif _eb_pdf_err_file(sig, sol_ed).exists():
+                _msg = _eb_pdf_err_file(sig, sol_ed).read_text(encoding="utf-8")[:200]
+                st.error(f"详细解析版生成失败：{_msg}")
+                if st.button("🔄 重试生成详细解析版", use_container_width=True, key=f"eb_retry_sol_{sig}"):
+                    try:
+                        _eb_pdf_err_file(sig, sol_ed).unlink()
+                    except Exception:
+                        pass
+                    _eb_pdf_threads.pop((sig, sol_ed), None)
+                    st.rerun(scope="fragment")
+            else:
+                st.caption("⏳ 详细解析版生成中…（生成完自动出现下载按钮）")
 
 
 def _build_solution_tutor(user_api_key, user_api_url, user_model_name):
@@ -2150,6 +2173,58 @@ if active_module == "🎯 智能拼好卷":
                         state_mgr.record_paper_generation(_ypaper_qs)
                         state_mgr.set_last_papers([[q.id for q in _ypaper_qs]])
                         st.rerun()
+
+    # 其它「整套模拟卷」类书目（超越10套 / 李林六套卷）：按套号直接出整卷
+    _SET_BOOKS = [
+        ("超越10套", "📚 或:直接做整套合工大超越10套", 6000),
+        ("李林六套卷", "📚 或:直接做整套李林冲刺6套卷", 6099),
+    ]
+    for _set_book, _set_label, _set_base in _SET_BOOKS:
+        _set_qs = [q for q in raw_questions if getattr(q, "book", "") == _set_book]
+        if not _set_qs:
+            continue
+        _set_nums = sorted({int(q.id.split("-")[0]) - _set_base for q in _set_qs if q.id.split("-")[0].isdigit()})
+        if not _set_nums:
+            continue
+        with st.expander(_set_label, expanded=False):
+            _set_counts = {n: len([q for q in _set_qs if q.id.split("-")[0] == str(_set_base + n)]) for n in _set_nums}
+            _set_opts = [f"第{n}套（{_set_counts[n]} 题）" for n in _set_nums]
+            st.caption("按套号顺序选一套直接出整卷(暂无答案解析,可用 AI 名师答疑)。")
+            _sc1, _sc2 = st.columns([3, 1])
+            with _sc1:
+                _set_pick = st.selectbox(
+                    "选择套", _set_opts, index=0,
+                    key=f"p1_set_sel_{_set_book}_{current_subject.value}",
+                    label_visibility="collapsed",
+                )
+            with _sc2:
+                _set_go = st.button(
+                    "📄 出这套卷", use_container_width=True,
+                    key=f"p1_set_btn_{_set_book}_{current_subject.value}",
+                )
+            if _set_go:
+                _set_n = _set_nums[_set_opts.index(_set_pick)]
+                _set_prefix = str(_set_base + _set_n)
+                _set_paper_qs = sorted(
+                    [q for q in _set_qs if q.id.split("-")[0] == _set_prefix],
+                    key=lambda q: parse_qid_tuple(q.id),
+                )
+                if _set_paper_qs and len(_set_paper_qs) != 22:
+                    st.warning(f"⚠️ {_set_book} 第{_set_n}套应有 22 题，实际 {len(_set_paper_qs)} 题。")
+                if _set_paper_qs:
+                    paper = PaperItem(
+                        title=f"{_set_book} 第{_set_n}套",
+                        paper_id=f"{_set_book}-{current_subject.value}-{_set_n}",
+                        subject=current_subject,
+                        mode=PaperMode.FULL_10_6_6,
+                        questions=_set_paper_qs,
+                        target_chapters={q.chapter for q in _set_paper_qs},
+                    )
+                    st.session_state.current_paper_p1 = paper
+                    st.session_state.current_bundle_p1 = None
+                    state_mgr.record_paper_generation(_set_paper_qs)
+                    state_mgr.set_last_papers([[q.id for q in _set_paper_qs]])
+                    st.rerun()
 
     # 仅在点击生成按钮时触发组卷
     if start_assemble:
@@ -4147,6 +4222,11 @@ elif active_module == "🧭 复盘 · 薄弱章节":
 
         _rv_kpi_board()
 
+        # 预初始化视图产物：任何视图分支未赋值时，公共尾部的 PDF 面板守卫也不会 NameError（DS 一轮 P1-0）
+        _rv_z_ids: list = []
+        _rv_o_ids: list = []
+        _rv_pick: str = ""
+
         # 视图切换：按章节（默认） vs 按最近真题 vs 到期真题 vs 重点错题 vs 错题拼卷
         _rv_view = st.radio(
             "复盘视图",
@@ -5163,6 +5243,30 @@ elif active_module == "🧭 复盘 · 薄弱章节":
                             st.caption("生成时间偏长。可稍后刷新页面，或点上方的「重试生成」。")
                     else:
                         st.session_state.pop(_exp_wait_key, None)
+
+        # ---- 到期真题：复用每日错题的 A4 做题本/紧凑版/解析版异步导出（2026-11-28） ----
+        # 导出范围=当前视图全部到期真题（_rv_z_ids，已按逾期天数降序），不受每页 10 道分页限制；
+        # sig 加 rvdue_ 前缀，避免与每日错题/错题拼卷同题集合时缓存文件名碰撞、PDF 内标题串味。
+        if _rv_view == "到期真题" and _rv_z_ids:
+            _due_qs = [_q_by_id3[q] for q in _rv_z_ids if q in _q_by_id3]
+            if _due_qs:
+                if len(_due_qs) < len(_rv_z_ids):
+                    st.warning(f"有 {len(_rv_z_ids) - len(_due_qs)} 道到期真题不在当前题库，已跳过导出。")
+                _due_qids = [q.id for q in _due_qs]
+                _due_sig = "rvdue_" + hashlib.md5("|".join(sorted(_due_qids)).encode("utf-8")).hexdigest()[:8]
+                _due_pdf_id = f"到期真题_{current_subject.value}_{_due_sig}"
+                st.markdown("---")
+                st.markdown("##### 📕 导出到期真题做题本（可打印纸质先做）")
+                st.caption(f"共 {len(_due_qs)} 道到期真题（含全部页码，按逾期天数从多到少排序）；生成完自动出现下载按钮。判分后如需更新导出集合，请刷新页面。")
+                render_eb_pdf_panel(
+                    sig=_due_sig,
+                    qs=_due_qs,
+                    paper_id=_due_pdf_id,
+                    subject_str=current_subject.value,
+                    user_api_key=user_api_key,
+                    title=f"到期真题复习 · {current_subject.value} · 共 {len(_due_qs)} 题",
+                    editions=(PDFEdition.WORKBOOK_A4.value, PDFEdition.COMPACT_A4.value),
+                )
 
         _rv_ch_key = "重点错题" if _rv_view == "重点错题" else _rv_pick
         render_rv_cards(_rv_z_ids, _rv_o_ids, _rv_ch_key,

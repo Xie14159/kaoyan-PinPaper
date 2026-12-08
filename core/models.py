@@ -156,6 +156,9 @@ class PaperItem:
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     seed: int | None = None
     target_chapters: set[str] = field(default_factory=set)
+    # 每日错题等"网页题号即最终题号"的场景：PDF 必须原样沿用传入顺序，
+    # 不能再按题型重排，否则第 N 题的答案会对应到网页第 N 题的另一道题。
+    preserve_order: bool = False
 
     @property
     def total_count(self) -> int:

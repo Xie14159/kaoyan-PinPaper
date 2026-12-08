@@ -454,6 +454,66 @@ def save_ai_config(cfg: dict) -> None:
 # 拼卷配置本地持久化（刷新页面不丢）
 PAPER_CONFIG_FILE = Path(__file__).resolve().parent / "user_data" / "paper_config.json"
 
+# 每日错题「复盘临时题包」：按日期临时替换当天安排，不改错题本、不改艾宾浩斯曲线。
+# 文件不存在=常规每日错题；disabled=true=已退出；date 不匹配=自动失效（跨日不会误用）。
+DAILY_OVERRIDE_FILE = Path(__file__).resolve().parent / "user_data" / "daily_override.json"
+
+
+def _load_daily_override() -> dict:
+    """读取临时题包配置；损坏时返回空 dict，绝不阻断每日错题主流程。"""
+    try:
+        if not DAILY_OVERRIDE_FILE.exists():
+            return {}
+        _data = json.loads(DAILY_OVERRIDE_FILE.read_text(encoding="utf-8"))
+        return _data if isinstance(_data, dict) else {}
+    except Exception:
+        logger.exception("读取每日错题临时题包失败: %s", DAILY_OVERRIDE_FILE)
+        return {}
+
+
+def _save_daily_override(data: dict) -> bool:
+    """原子写临时题包配置，避免半截 JSON 让每日错题页面回退到常规选题。"""
+    try:
+        DAILY_OVERRIDE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _tmp = DAILY_OVERRIDE_FILE.with_name(DAILY_OVERRIDE_FILE.name + ".tmp")
+        _tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(_tmp, DAILY_OVERRIDE_FILE)
+        return True
+    except Exception:
+        logger.exception("保存每日错题临时题包失败: %s", DAILY_OVERRIDE_FILE)
+        return False
+
+
+def _daily_override_for_today(today_s: str, subject: str = "") -> dict:
+    """返回今天生效的临时题包；disabled、日期不符、科目不符、空题号一律视为不生效。"""
+    _d = _load_daily_override()
+    if not _d or _d.get("disabled"):
+        return {}
+    if str(_d.get("date", "")) != today_s:
+        return {}
+    if subject and str(_d.get("subject", "")) not in ("", subject):
+        return {}
+    _ids = [str(x) for x in (_d.get("question_ids") or []) if isinstance(x, str) and x.strip()]
+    if not _ids:
+        return {}
+    return {**_d, "question_ids": _ids}
+
+
+def _disable_daily_override() -> bool:
+    """退出临时题包：幂等置 disabled，并把当前配置追加到 history（同一次原子写）。"""
+    _d = _load_daily_override()
+    if not _d or _d.get("disabled"):
+        return True
+    _snap = {k: _d.get(k) for k in ("date", "title", "reason", "question_ids", "created_at", "reviewed_by")}
+    _hist = _d.get("history")
+    if not isinstance(_hist, list):
+        _hist = []
+    _hist.append(_snap)
+    _d["history"] = _hist
+    _d["disabled"] = True
+    _d["disabled_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return _save_daily_override(_d)
+
 # 全局配置 key（不随科目变化）
 _GLOBAL_CONFIG_KEYS = [
     "p1_basic", "p1_comp", "p1_adv", "p1_tag",
@@ -549,7 +609,7 @@ _eb_pdf_threads_lock = threading.Lock()  # 保护 _eb_pdf_threads 的并发读�
 
 # 排版版本：题号对齐修复后，旧缓存 PDF 会与新代码产出的题序不一致，
 # 文件名带版本号让旧缓存自动失配（旧文件随后台清理逻辑回收），避免用户拿到旧错版 PDF。
-_EB_PDF_LAYOUT_VER = "L2"
+_EB_PDF_LAYOUT_VER = "L3"
 
 
 def _eb_cache_key(sig: str) -> str:
@@ -576,14 +636,16 @@ def _eb_sig_family(sig: str) -> str:
     return ""
 
 
-def _gen_eb_pdf_worker(sig, q_items, paper_id, title, subject_str, edition_str) -> None:
+def _gen_eb_pdf_worker(sig, q_items, paper_id, title, subject_str, edition_str,
+                       preserve_order: bool = False) -> None:
     """后台线程：纯函数渲染 PDF 写文件（不碰 st / session_state / cache_data）。
     成功后清理同 edition 其它 sig 的旧文件；失败写 .err 文件。"""
     try:
         ed = PDFEdition(edition_str)
         sub = SubjectType(subject_str) if subject_str in [x.value for x in SubjectType] else SubjectType.MATH_1
         paper_item = PaperItem(title=title, paper_id=paper_id, subject=sub,
-                               mode=PaperMode.FULL_10_6_6, questions=list(q_items))
+                               mode=PaperMode.FULL_10_6_6, questions=list(q_items),
+                               preserve_order=preserve_order)
         pdf = PDFService().render_pdf_bytes(paper_item, edition=ed)
         target = _eb_pdf_file(sig, edition_str)
         # 用字符串拼接而不是 with_suffix：edition 若将来出现点号（如 a4.v2），with_suffix 会替换错段
@@ -639,10 +701,13 @@ def _gen_eb_pdf_worker(sig, q_items, paper_id, title, subject_str, edition_str) 
             print(f"[EB_PDF] 生成失败且无法写错误日志 {sig}/{edition_str}: {log_ex}", file=sys.stderr)
 
 
-def _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, edition_str) -> bool:
+def _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, edition_str,
+                   preserve_order: bool = False) -> bool:
     """确保后台生成线程已启动；返回 True 表示已就绪（文件存在）。"""
     if _eb_pdf_file(sig, edition_str).exists():
         return True
+    # 同一 (sig, edition) 只能有一个 worker；preserve_order 不同的调用方必须用不同 sig，
+    # 否则会复用错误题序的旧文件（每日错题 sig 带 po1_ 前缀）。
     key = (sig, edition_str)
     with _eb_pdf_threads_lock:
         th = _eb_pdf_threads.get(key)
@@ -652,7 +717,7 @@ def _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, edition_str) -> b
         if th is None:
             th = threading.Thread(
                 target=_gen_eb_pdf_worker,
-                args=(sig, list(q_items), paper_id, title, subject_str, edition_str),
+                args=(sig, list(q_items), paper_id, title, subject_str, edition_str, preserve_order),
                 daemon=True,
             )
             _eb_pdf_threads[key] = th
@@ -664,6 +729,7 @@ def _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, edition_str) -> b
 def render_eb_pdf_panel(sig: str, qs, paper_id: str, subject_str: str,
                         user_api_key: str, missing_qs=None, ai_ready_key: str = "",
                         title: str | None = None,
+                        preserve_order: bool = False,
                         editions: tuple[str, ...] = (
                             PDFEdition.WORKBOOK_A4.value,
                             PDFEdition.COMPACT_A4.value,
@@ -681,7 +747,7 @@ def render_eb_pdf_panel(sig: str, qs, paper_id: str, subject_str: str,
 
     # ① A4 做题本
     if wb_ed in _editions:
-        if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, wb_ed):
+        if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, wb_ed, preserve_order):
             st.download_button(
                 "📝 下载 A4 做题本", data=_eb_pdf_file(sig, wb_ed).read_bytes(),
                 file_name=f"{paper_id}_A4做题本.pdf", mime="application/pdf",
@@ -702,7 +768,7 @@ def render_eb_pdf_panel(sig: str, qs, paper_id: str, subject_str: str,
 
     # ①b 紧凑版 A4 打印（含题库题号）：一页多题省纸（2026-10-26 新增，DS+Claude 评审通过）
     if cmp_ed in _editions:
-        if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, cmp_ed):
+        if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, cmp_ed, preserve_order):
             st.download_button(
                 "🖨️ 紧凑版 A4 打印（含题号）", data=_eb_pdf_file(sig, cmp_ed).read_bytes(),
                 file_name=f"{paper_id}_紧凑版打印.pdf", mime="application/pdf",
@@ -768,7 +834,7 @@ def render_eb_pdf_panel(sig: str, qs, paper_id: str, subject_str: str,
             else:
                 st.info("未配置 API Key，AI 名师暂不可用。")
         else:
-            if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, sol_ed):
+            if _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, sol_ed, preserve_order):
                 st.download_button(
                     "📑 下载详细解析版", data=_eb_pdf_file(sig, sol_ed).read_bytes(),
                     file_name=f"{paper_id}_详细解析.pdf", mime="application/pdf",
@@ -3783,7 +3849,39 @@ elif active_module == "📅 每日错题":
     # 考点覆盖：qid -> 章节 映射，选题按章节轮转，11 道尽量覆盖不同考点
     # 考点覆盖：qid -> 章节 映射（无 chapter 的题回退到 qid 前缀作伪章节，防止全部落入空桶稀释覆盖）
     _eb_chapter_map = {qid: (_q_by_id2[qid].chapter or qid.split("-")[0] or "其他") for qid in _q_by_id2}
+    # 复盘临时题包：按日期覆盖当天安排，优先级高于常规 get_assigned_today。
+    # 仅当题号在当前题库且仍在 active 错题池时启用；缺题逐条提示，绝不静默少题。
+    _eb_override = _daily_override_for_today(_eb_today_s, current_subject.value)
+    _eb_override_active = False
     _eb_assigned = state_mgr.get_assigned_today()
+    if _eb_override:
+        _ov_all = list(_eb_override["question_ids"])
+        _ov_ids = [q for q in _ov_all if q in _q_by_id2 and state_mgr.is_in_active_pool(q)]
+        _ov_missing = [q for q in _ov_all if q not in _q_by_id2 or not state_mgr.is_in_active_pool(q)]
+        if _ov_ids:
+            _eb_override_active = True
+            _eb_assigned = _ov_ids
+            st.markdown(
+                '<div style="background:#f3e8ff;border:1px solid #a855f7;border-radius:10px;'
+                'padding:10px 14px;margin:4px 0 10px 0;font-size:13px;color:#6b21a8;">'
+                f'📌 <b>{html.escape(str(_eb_override.get("title", "复盘临时题包")))}</b><br>'
+                f'{html.escape(str(_eb_override.get("reason", "")))}<br>'
+                f'共 {len(_ov_ids)} 道 · 审核：{html.escape(str(_eb_override.get("reviewed_by", "")))} · '
+                '不改错题本，判分照常写入艾宾浩斯；退出后恢复常规每日错题。'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+            if _ov_missing:
+                st.warning("临时题包有题号不在 active 错题池，已跳过：" + "、".join(_ov_missing))
+            if st.button("退出临时题包（恢复常规每日错题）", key=f"eb_ov_exit_{current_subject.value}",
+                         use_container_width=True):
+                if _disable_daily_override():
+                    st.session_state[_eb_list_key] = []
+                    st.rerun()
+                else:
+                    st.error("退出临时题包失败：配置写入失败，请检查 user_data 目录权限后重试。")
+        else:
+            st.warning("临时题包的题号都不在当前 active 错题池，已回退常规每日错题。")
     if not _eb_assigned:
         # 循环补选:过滤掉"不在当前加载题库/已处理"后不足11道就继续从池子补选,直到凑满11道或池子空。
         # 修复:原逻辑 select 一次就过滤,若其中有道不在加载题库就会少推(如9道)。
@@ -3833,10 +3931,16 @@ elif active_module == "📅 每日错题":
             _subj_rank = 9
         _type_rank = (QuestionType.CHOICE, QuestionType.FILL_BLANK, QuestionType.SOLUTION).index(_qq.question_type) if _qq.question_type in (QuestionType.CHOICE, QuestionType.FILL_BLANK, QuestionType.SOLUTION) else 9
         return (_subj_rank, _type_rank)
-    _eb_ids = tuple(sorted(_eb_ids, key=_eb_order))
+    # 复盘临时题包按配置文件顺序渲染（单选→填空→解答）；常规每日错题仍按学科+题型排序。
+    if not _eb_override_active:
+        _eb_ids = tuple(sorted(_eb_ids, key=_eb_order))
     st.session_state[_eb_list_key] = list(_eb_ids)
     # 再开 11 道：显式追加到今日安排（刷新后仍保留），不触发自动重新安排
-    if st.button(f"➕ 今天做完了，再开 {_EB_DAILY} 道错题", use_container_width=True, key=f"eb_more_{current_subject.value}"):
+    if st.button(f"➕ 今天做完了，再开 {_EB_DAILY} 道错题", use_container_width=True,
+                 key=f"eb_more_{current_subject.value}",
+                 disabled=_eb_override_active,
+                 help="复盘临时题包不支持再开；如需加练，先点上方『退出临时题包』恢复常规每日错题。"
+                 if _eb_override_active else None):
         # 追加批次也走同一套 due→stubborn→newbie + 章节轮转，并带上当天已用高数证明题配额；
         # 线代证明题不占配额。不能再用旧的“按加入时间/错次手工排序”，否则每追加一批就可能多塞高数证明题。
         _proof_used_today = sum(1 for q in _eb_assigned if state_mgr.is_capped_proof_id(q))
@@ -3877,8 +3981,9 @@ elif active_module == "📅 每日错题":
                 st.rerun()
 
         # ---- PDF 导出（异步后台生成 + 文件缓存：点按钮秒回，PDF 生成完自动出现下载按钮） ----
-        # (DS终审13中危-2)顺序无关:同一批题无论排序变化,PDF缓存都命中,不重复生成
-        _eb_sig = hashlib.md5("|".join(sorted(_eb_ids)).encode("utf-8")).hexdigest()[:8]
+        # 每日错题的题号顺序就是最终题序：sig 必须对顺序敏感，且带 po1_ 前缀，
+        # 避免与其它模块同题集、或旧版顺序无关缓存互相复用。
+        _eb_sig = "po1_" + hashlib.md5("|".join(_eb_ids).encode("utf-8")).hexdigest()[:8]
         _eb_pdf_id = f"今日错题_{current_subject.value}_{_eb_sig}"
         _eb_missing = [q for q in _eb_qs if needs_solution(q)]
         render_eb_pdf_panel(
@@ -3889,6 +3994,7 @@ elif active_module == "📅 每日错题":
             user_api_key=user_api_key,
             missing_qs=_eb_missing,
             ai_ready_key=f"eb_ai_ready_{current_subject.value}_{_eb_sig}",
+            preserve_order=True,
         )
 
         # ---- 题目卡片（智能拼好卷风格：题号 + 题干 + 选项 + 反馈按钮） ----

@@ -291,6 +291,18 @@ class PDFService:
 
         return sorted(list(questions), key=_type_rank)
 
+    @classmethod
+    def questions_in_print_order(cls, paper: PaperItem) -> list:
+        """PDF 题序唯一入口。
+
+        默认按题型重排；每日错题等由网页传入已定稿题序的场景，
+        paper.preserve_order=True 时严格原样返回，保证纸上第 N 题
+        与网页第 N 题、解析版第 N 条答案指向同一道题。
+        """
+        if getattr(paper, "preserve_order", False):
+            return list(paper.questions)
+        return cls.order_questions_for_print(paper.questions)
+
     @staticmethod
     def format_stem_html(q_idx: int, q) -> str:
         """题干 HTML：有原卷裁图(stem_img)时直接嵌图，否则走文字格式化。
@@ -519,7 +531,7 @@ table th {
 
         # 整卷真题与解析版共用同一题序真源：卷面本就是"选择→填空→解答"，
         # 稳定排序对已分组输入是恒等变换；对乱序拼卷则保证题号与答案版一致。
-        _print_qs = self.order_questions_for_print(paper.questions)
+        _print_qs = self.questions_in_print_order(paper)
         choices = [q for q in _print_qs if q.question_type == QuestionType.CHOICE]
         fills = [q for q in _print_qs if q.question_type == QuestionType.FILL_BLANK]
         solutions = [q for q in _print_qs if q.question_type == QuestionType.SOLUTION]
@@ -594,7 +606,7 @@ table th {
     def _build_workbook_html(self, paper: PaperItem) -> str:
         sub_cn, _ = self._get_subject_info(paper.subject)
 
-        _print_qs = self.order_questions_for_print(paper.questions)  # 统一题序（与解析版/紧凑版一致）
+        _print_qs = self.questions_in_print_order(paper)  # 统一题序（与解析版/紧凑版一致）
         choices = [q for q in _print_qs if q.question_type == QuestionType.CHOICE]
         fills = [q for q in _print_qs if q.question_type == QuestionType.FILL_BLANK]
         solutions = [q for q in _print_qs if q.question_type == QuestionType.SOLUTION]
@@ -699,7 +711,7 @@ table th {
         q_idx = 1
         prev_cat = None
         prev_type = None
-        for q in self.order_questions_for_print(paper.questions):  # 与做题本/解析版同一题序
+        for q in self.questions_in_print_order(paper):  # 与做题本/解析版同一题序
             cat = getattr(q, "category", None)
             cat_cn = cat_names.get(cat, "其他")
             t_title = type_titles.get(q.question_type, "题目")
@@ -985,7 +997,7 @@ table th, table td {{
         blocks: list[str] = []
         # 解析版与做题本共用同一题序：选择题 1..n → 填空题接着 → 解答题接着，
         # 保证纸上"第 N 题"和答案里的"第 N 条"是同一道题。
-        for idx, q in enumerate(self.order_questions_for_print(paper.questions), start=1):
+        for idx, q in enumerate(self.questions_in_print_order(paper), start=1):
             stem_html = self.format_stem_html(idx, q)
             meta_row = self._build_meta_row(q)
             options_html = ("" if getattr(q, "stem_img", "") else self._render_options_grid(q.options)) if q.options else ""

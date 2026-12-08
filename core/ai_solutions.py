@@ -387,8 +387,22 @@ def _multi_answer_conflict(text, is_choice=True) -> bool:
     return len(u) > 1
 
 
+_IMAGE_ONLY_STEMS = {"（题干见下图）", "(题干见下图)", "题干见下图", "见下图", "（见下图）"}
+
+
+def is_image_only_question(q) -> bool:
+    """纯图片题干（如李林四套卷）：题库只有裁剪图，没有文字题干与答案。
+    AI 看不到图，补全只会凭空编答案，所以不进入 AI 生成流程。"""
+    stem = (getattr(q, "stem", "") or "").strip()
+    if not (getattr(q, "stem_img", "") or "").strip():
+        return False
+    return not stem or stem in _IMAGE_ONLY_STEMS or _is_placeholder(stem)
+
+
 def needs_solution(q) -> bool:
     """题目是否缺少答案或解析（需要 AI 补全）；空串与占位符（略/见解析）视为缺失"""
+    if is_image_only_question(q):
+        return False
     has_answer = bool((q.answer or "").strip()) and not _is_placeholder(q.answer)
     has_solution = bool((q.solution or "").strip()) and not _is_placeholder(q.solution)
     return not (has_answer and has_solution)

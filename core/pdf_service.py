@@ -301,8 +301,8 @@ class PDFService:
         if img:
             try:
                 b64 = base64.b64encode(Path(img).read_bytes()).decode("ascii")
-                num_prefix = f'<span class="q-num">{q_idx}.&nbsp;</span>'
-                return (f'<div class="q-stem">{num_prefix}'
+                # 裁图本身已含原卷题号，再补一个序号会印出「1.  1. 设…」
+                return (f'<div class="q-stem">'
                         f'<img src="data:image/png;base64,{b64}" style="max-width:100%;height:auto;">'
                         f'</div>')
             except Exception as exc:  # noqa: BLE001

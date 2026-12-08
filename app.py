@@ -2174,10 +2174,11 @@ if active_module == "🎯 智能拼好卷":
                         state_mgr.set_last_papers([[q.id for q in _ypaper_qs]])
                         st.rerun()
 
-    # 其它「整套模拟卷」类书目（超越10套 / 李林六套卷）：按套号直接出整卷
+    # 其它「整套模拟卷」类书目（超越10套 / 李林六套卷 / 李林四套卷）：按套号直接出整卷
     _SET_BOOKS = [
         ("超越10套", "📚 或:直接做整套合工大超越10套", 6000),
         ("李林六套卷", "📚 或:直接做整套李林冲刺6套卷", 6099),
+        ("李林四套卷", "📚 或:直接做整套李林四套卷", 6200),
     ]
     for _set_book, _set_label, _set_base in _SET_BOOKS:
         _set_qs = [q for q in raw_questions if getattr(q, "book", "") == _set_book]

@@ -24,7 +24,7 @@ from pathlib import Path, PurePath
 import markdown
 
 from core.ai_solutions import AI_MARK, get_ai_solution, stem_fingerprint, split_answer_from_text, _is_placeholder, _is_choice_type, _clean_final_answer
-from core.models import PaperItem, QuestionItem, QuestionType, SubjectType, ChapterCategory
+from core.models import PaperItem, PaperMode, QuestionItem, QuestionType, SubjectType, ChapterCategory
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +122,7 @@ class PDFService:
                     {{left: '\\\\(', right: '\\\\)', display: false}},
                     {{left: '\\\\[', right: '\\\\]', display: true}}
                 ],
+                ignoredClasses: ["katex", "no-render"],
                 {macro_js}
             }});
         }}
@@ -162,9 +163,10 @@ class PDFService:
             delimiters: [
                 {left: '$$', right: '$$', display: true},
                 {left: '$', right: '$', display: false},
-                {left: '\\(', right: '\\)', display: false},
-                {left: '\\[', right: '\\]', display: true}
+                {left: '\\\\(', right: '\\\\)', display: false},
+                {left: '\\\\[', right: '\\\\]', display: true}
             ],
+            ignoredClasses: ["katex", "no-render"],
             macros: {
                 "\\wideparen": "\\overset{\\frown}{#1}",
                 "\\oiint": "\\iint",
@@ -192,7 +194,9 @@ class PDFService:
         """解决所有 LaTeX / KaTeX 语法不兼容与特殊字符宏映射"""
         s = re.sub(r'\\wideparen\s*\{([^}]+)\}', r'\\overset{\\frown}{\1}', s)
         s = re.sub(r'\\wideparen\s+([A-Za-z0-9]+)', r'\\overset{\\frown}{\1}', s)
-        s = re.sub(r'\\\\([a-zA-Z])', r'\\\\ \1', s)
+        # 行分隔符后紧跟字母时补空格（防止 \\alpha 被当成未知命令）；
+        # 负向后顾：\\\vdots 这类“换行+命令”三反斜杠写法不能被拆开（否则印出字面 vdots）
+        s = re.sub(r'(?<!\\)\\\\([a-zA-Z])', r'\\\\ \1', s)
         s = s.replace('<', r'\lt ').replace('>', r'\gt ')
         s = s.replace(r'\oiint', r'\iint')
         s = re.sub(r'\\mathring\s*\{([^}]+)\}', r'\\overset{\\circ}{\1}', s)
@@ -212,6 +216,10 @@ class PDFService:
         
         # 剥离前缀序号
         s = re.sub(r"^(?:\*\*\(\d+\)\*\*|\(\d+\)|（\d+）|\d+[.．、])\s*", "", text.strip())
+        # 剥离题干自带的「(本题满分 X 分)」：卷面分值由章节标题统一声明，
+        # 且不同年份/来源的分值口径不一致（2026 年题库就有 10/12 混排），
+        # 留着会与卷首「共 70 分」打架。
+        s = re.sub(r"^[（(]\s*(?:本题|本小题)\s*满分\s*\d+\s*分\s*[）)]\s*", "", s)
 
         math_store: dict[str, str] = {}
         
@@ -304,10 +312,11 @@ class PDFService:
         return cls.order_questions_for_print(paper.questions)
 
     @staticmethod
-    def format_stem_html(q_idx: int, q) -> str:
+    def format_stem_html(q_idx: int, q, num_html: str | None = None) -> str:
         """题干 HTML：有原卷裁图(stem_img)时直接嵌图，否则走文字格式化。
 
         贾基85套卷是扫描版 PDF，文字层乱码且分数/上下标走形，导出 PDF 必须用原图。
+        num_html：自定义题号 HTML（紧凑版按真题卷用 "(1)" 形式），None 时用默认 "1." 。
         """
         img = getattr(q, "stem_img_path", "") or getattr(q, "stem_img", "")
         if img:
@@ -319,21 +328,34 @@ class PDFService:
                         f'</div>')
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"题干图片读取失败，PDF 中该题只能印文字版 {img}: {exc}")
-                return (PDFService.format_question_stem(q_idx, q.stem)
+                return (PDFService.format_question_stem(q_idx, q.stem, num_html)
                         + '<p class="q-note" style="font-size:10px;color:#b00;">'
                           '（原卷题干图未能嵌入，公式可能走形，请对照纸质卷）</p>')
-        return PDFService.format_question_stem(q_idx, q.stem)
+        return PDFService.format_question_stem(q_idx, q.stem, num_html)
 
-    def format_question_stem(q_idx: int, stem_text: str) -> str:
-        """格式化题干：剥离原有冗余序号，将纯黑序号（如 1. ）置于首行题干最前列，实现标准试卷流式排版"""
+    def format_question_stem(q_idx: int, stem_text: str, num_html: str | None = None) -> str:
+        """格式化题干：剥离原有冗余序号，将题号置于首行题干最前列，实现标准试卷流式排版"""
         formatted = PDFService.format_math_text(stem_text)
-        num_prefix = f'<span class="q-num">{q_idx}.&nbsp;</span>'
+        num_prefix = num_html if num_html is not None else f'<span class="q-num">{q_idx}.&nbsp;</span>'
         if formatted.startswith("<p>"):
             return f"<p>{num_prefix}" + formatted[3:]
         elif formatted.startswith("<div>"):
             return f"<div>{num_prefix}" + formatted[5:]
         else:
             return f"<p>{num_prefix}{formatted}</p>"
+
+    @staticmethod
+    def newlines_to_br(html_fragment: str) -> str:
+        """段落内换行转 <br>（真题卷小问 (Ⅰ)(Ⅱ) 各占一行）；$$…$$ 显示公式内部不动。"""
+        parts = html_fragment.split("$$")
+        for i, seg in enumerate(parts):
+            if i % 2 == 0:
+                # 只有“小问起行”或“冒号后起行”才断行，句中软换行仍按空格接排
+                seg = re.sub(r"[ \t\u3000]*\n[ \t\u3000]*(?=[(（]\s*(?:Ⅰ|Ⅱ|Ⅲ|1|2|3|[IVX]{1,3})\s*[)）])", "<br>", seg)
+                seg = re.sub(r"[：:][ \t\u3000]*\n[ \t\u3000]*", "：<br>", seg)
+                seg = re.sub(r"[ \t\u3000]*\n[ \t\u3000]*", " ", seg)
+                parts[i] = seg
+        return "$$".join(parts)
 
     def _get_common_css(self) -> str:
         """标准试卷纯净排版样式（无框线，序号前置）"""
@@ -407,6 +429,7 @@ body {
     font-size: 10.5pt;
     color: #000000;
     display: inline;
+    margin-right: 0.22em;
 }
 .q-stem {
     font-size: 10.5pt;
@@ -577,6 +600,10 @@ table th {
         body_content = "\n".join(blocks)
         katex_head = self._get_katex_headers()
         common_css = self._get_common_css()
+        _paper_kind = (
+            "全真模考（选填模拟 · 大题真题）"
+            if paper.mode == PaperMode.MIX_SIM_REAL else "模拟试卷"
+        )
 
         return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -591,7 +618,7 @@ table th {
 <body>
 
 <div class="paper-header">
-    <div class="paper-title">2026 年全国硕士研究生招生考试数学（{sub_cn}）模拟试卷</div>
+    <div class="paper-title">2026 年全国硕士研究生招生考试数学（{sub_cn}）{_paper_kind}</div>
     <div class="paper-meta">考试时间: 180 分钟 · 满分: 150 分 · 共 {paper.total_count} 题 · 卷号: {paper.paper_id}</div>
 </div>
 
@@ -682,13 +709,11 @@ table th {
 </html>"""
 
     # =========================================================================
-    # 2b. 紧凑打印版 HTML（2026-10-26 新增，DS+Claude 评审裁决实现）
+    # 2b. 紧凑打印版 HTML（2026-12-10 改版：仿真题卷版式）
     # =========================================================================
     def _build_compact_html(self, paper: PaperItem) -> str:
-        """紧凑打印版：一页多题省纸；题头含题库题号 ID（打印后回系统定位/对答案）。
-        评审裁决：选择/填空零留白、解答 2cm 虚线演算框；解答题允许跨页防页底空白；
-        页脚页码+科目、打印显式输出背景（-webkit-print-color-adjust）；
-        KaTeX 字号继承正文；q.id 小字+溢出截断；学科块间强制分页便于剪裁。"""
+        """紧凑打印版：按全国统考真题卷版式排——大标题、蓝色题型栏、(1)(2) 连续编号、
+        四列选项；不逐题印元信息，题库 ID 集中在卷末对照表，保留“打印后回系统定位”的能力。"""
         sub_cn, _ = self._get_subject_info(paper.subject)
         created = ""
         try:
@@ -696,63 +721,58 @@ table th {
         except Exception:
             created = ""
 
-        cat_names = {
-            ChapterCategory.ADVANCED_MATH: "高等数学",
-            ChapterCategory.LINEAR_ALGEBRA: "线性代数",
-            ChapterCategory.PROBABILITY: "概率论",
-        }
-        type_titles = {
-            QuestionType.CHOICE: "选择题",
-            QuestionType.FILL_BLANK: "填空题",
-            QuestionType.SOLUTION: "解答题",
-        }
+        sections = [
+            (QuestionType.CHOICE, "一", "选择题",
+             "在每小题给出的四个选项中，只有一项符合题目要求，把所选项前的字母填在题后的括号内。"),
+            (QuestionType.FILL_BLANK, "二", "填空题", "把答案填在题中横线上。"),
+            (QuestionType.SOLUTION, "三", "解答题", "解答应写出文字说明、证明过程或演算步骤。"),
+        ]
 
+        ordered = self.questions_in_print_order(paper)
         blocks: list[str] = []
-        q_idx = 1
-        prev_cat = None
-        prev_type = None
-        for q in self.questions_in_print_order(paper):  # 与做题本/解析版同一题序
-            cat = getattr(q, "category", None)
-            cat_cn = cat_names.get(cat, "其他")
-            t_title = type_titles.get(q.question_type, "题目")
-            if cat != prev_cat:
-                blocks.append(f'<div class="section-title">{html.escape(cat_cn)} · {t_title}（{len([x for x in paper.questions if getattr(x,"category",None)==cat and x.question_type==q.question_type])} 题）</div>')
-                prev_type = q.question_type
-            elif q.question_type != prev_type:
-                blocks.append(f'<div class="section-title">{t_title}（{len([x for x in paper.questions if x.question_type==q.question_type])} 题）</div>')
-                prev_type = q.question_type
-            prev_cat = cat
-
-            book = html.escape(str(getattr(q, "book", "") or ""))
-            chapter = html.escape(str(getattr(q, "chapter", "") or ""))
-            qid = html.escape(str(getattr(q, "id", "") or ""))
-            head = (
-                '<div class="q-head">'
-                f'<span class="q-head-num">第 {q_idx} 题</span>'
-                f'<span class="q-head-meta">《{book}》· {chapter} · ID: {qid}</span>'
-                '</div>'
+        idx = 1
+        for qtype, roman, name, desc in sections:
+            group = [q for q in ordered if getattr(q, "question_type", None) == qtype]
+            if not group:
+                continue
+            blocks.append(
+                f'<div class="sec"><span class="sec-name">{roman}、{name}（共 {len(group)} 小题）</span>'
+                f'<span class="sec-desc">{desc}</span></div>'
             )
-            stem = PDFService.format_stem_html(q_idx, q)
-            if q.question_type == QuestionType.SOLUTION:
-                blocks.append(
-                    f'<div class="q-card q-card-solution">'
-                    f'<div class="q-block">{head}{stem}</div>'
-                    '<div class="answer-space"></div>'
-                    '</div>'
-                )
-            else:
-                opts = ""
-                if getattr(q, "options", None) and not getattr(q, "stem_img", ""):
-                    _opt_items = "".join(
-                        f'<div class="opt-item">{PDFService.format_math_text(opt)}</div>' for opt in q.options
+            for q in group:
+                if qtype == QuestionType.SOLUTION:
+                    # 大题照真题卷两行式：(15)（本题满分 10 分） / 缩进后的题干
+                    raw = str(getattr(q, "stem", "") or "")
+                    m = re.match(r"^\s*\d+\s*[.．、]\s*", raw)
+                    rest = raw[m.end():] if m else raw
+                    score = ""
+                    ms = re.match(r"^\s*[（(]\s*本题满分\s*(\d+)\s*分\s*[)）]\s*", rest)
+                    if ms:
+                        score = f"（本题满分 {ms.group(1)} 分）"
+                        rest = rest[ms.end():]
+                    if getattr(q, "stem_img_path", "") or getattr(q, "stem_img", ""):
+                        body = PDFService.format_stem_html(idx, q, num_html="")
+                    else:
+                        body = PDFService.format_question_stem(idx, rest, num_html="")
+                    body = PDFService.newlines_to_br(body)
+                    src = PDFService._exam_no_tag(q)
+                    meta = " · ".join(x for x in [src, score.strip("（）")] if x)
+                    meta_html = f'<span class="q-src">（{meta}）</span>' if meta else ""
+                    blocks.append(
+                        f'<div class="q q-sol"><div class="q-title">({idx}){meta_html}</div>'
+                        f'<div class="q-body">{body}</div></div>'
                     )
-                    opts = f'<div class="options-grid">{_opt_items}</div>'
-                blocks.append(
-                    f'<div class="q-card"><div class="q-block">{head}{stem}{opts}</div></div>'
-                )
-            q_idx += 1
+                else:
+                    src = PDFService._exam_no_tag(q)
+                    src_html = f'<span class="q-src">（{src}）</span>' if src else ""
+                    num_html = f'<span class="q-num">({idx})</span>{src_html}'
+                    stem = PDFService.format_stem_html(idx, q, num_html=num_html)
+                    opts = ""
+                    if getattr(q, "options", None) and not getattr(q, "stem_img", ""):
+                        opts = self._render_exam_options(q.options)
+                    blocks.append(f'<div class="q">{stem}{opts}</div>')
+                idx += 1
 
-        body_content = "\n".join(blocks)
         katex_head = self._get_katex_headers()
         css = self._get_compact_css(sub_cn, created)
         return f"""<!DOCTYPE html>
@@ -767,118 +787,122 @@ table th {
 </head>
 <body>
 
-<div class="paper-header">
-    <div class="paper-title">今日错题复习 · 数学{sub_cn} · 共 {len(paper.questions)} 题</div>
-    <div class="paper-meta">紧凑打印版 · 一页多题省纸 · 题头含题库题号 · {created} · 卷号: {html.escape(paper.paper_id)}</div>
-</div>
+<div class="exam-title">考研数学{sub_cn} · 错题复习卷</div>
+<div class="exam-sub">共 {len(paper.questions)} 题 · {created} · 卷号: {html.escape(paper.paper_id)}</div>
 
-{body_content}
+{"".join(blocks)}
 
 </body>
 </html>"""
 
+    # ---- 原卷题号（用于在卷面标注“某年第几题”） ----
+    _EXAM_NO_CACHE: dict | None = None
+
+    @classmethod
+    def _exam_no_map(cls) -> dict:
+        if cls._EXAM_NO_CACHE is None:
+            cls._EXAM_NO_CACHE = {}
+            try:
+                import json as _json
+                p = (Path(__file__).resolve().parent.parent / "题库资料" / "真题数学二"
+                     / "metadata" / "原卷题号映射.json")
+                if p.exists():
+                    cls._EXAM_NO_CACHE = _json.loads(p.read_text(encoding="utf-8"))
+            except Exception as e:  # 映射缺失不影响出卷
+                logging.warning(f"[pdf] 原卷题号映射读取失败: {e}")
+        return cls._EXAM_NO_CACHE
+
+    @classmethod
+    def _exam_no_tag(cls, q) -> str:
+        info = cls._exam_no_map().get(str(getattr(q, "id", "") or ""))
+        if not info:
+            return ""
+        return f'{info.get("year", "")} 年第 {info.get("no", "")} 题'
+
+    @staticmethod
+    def _render_exam_options(options: list) -> str:
+        """真题卷式选项：(A)(B)(C)(D)。短选项一行四个，中等一行两个，长选项独占一行。"""
+        def visible(o: str) -> int:
+            clean = re.sub(r"\\[a-zA-Z]+", "", o)
+            clean = re.sub(r"[\${}\\s]", "", clean)
+            return len(clean)
+
+        widest = max((visible(o) for o in options), default=0)
+        tall = any(re.search(r"\\begin\{(array|matrix|pmatrix|bmatrix|vmatrix|cases)\}", o) for o in options)
+        if tall:
+            cols = 2
+        else:
+            cols = 4 if widest <= 12 else (2 if widest <= 46 else 1)
+        items = []
+        for opt in options:
+            text = re.sub(r"^\s*([A-Da-d])\s*[.．、]\s*", r"(\1)", opt)
+            if visible(opt) <= 26 and not re.search(r"\\left\\?[{(]|\\begin\{", text):
+                text = re.sub(r"\\frac(?![a-zA-Z])", r"\\dfrac", text)
+            items.append(f'<div class="opt">{PDFService.format_math_text(text)}</div>')
+        return f'<div class="opts opts-{cols}">' + "".join(items) + "</div>"
+
     def _get_compact_css(self, sub_cn: str, created: str) -> str:
-        """紧凑版专属 CSS：小字号+高密度+防截断+打印友好（与公共 CSS 隔离，不影响其他版本）"""
+        """紧凑版专属 CSS：仿真题卷（宋体正文 + 蓝色题型栏 + 四列选项），仍保持省纸。"""
         return f"""
 @page {{
     size: A4 portrait;
-    margin: 9mm 10mm 11mm 10mm;
+    margin: 13mm 15mm 12mm 15mm;
     @bottom-center {{
-        content: "今日错题 · 数学{sub_cn} · 第 " counter(page) " 页 / 共 " counter(pages) " 页";
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-        font-size: 7.5pt;
-        color: #94a3b8;
+        content: "考研数学{sub_cn} · 错题复习卷 · 第 " counter(page) " 页 / 共 " counter(pages) " 页";
+        font-family: "SimSun", "宋体", serif;
+        font-size: 8pt;
+        color: #666;
     }}
 }}
 @media print {{
-    body {{
-        -webkit-print-color-adjust: exact;
-        print-color-adjust: exact;
-    }}
+    body {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
 }}
 * {{ box-sizing: border-box; }}
 body {{
-    font-family: "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    font-size: 10.5px;
-    line-height: 1.3;
-    color: #0f172a;
-    background: #ffffff;
+    font-family: "Times New Roman", "SimSun", "宋体", "Songti SC", serif;
+    font-size: 10.5pt;
+    line-height: 1.95;
+    color: #000;
+    background: #fff;
     margin: 0;
     padding: 0;
-    -webkit-font-smoothing: antialiased;
 }}
-.paper-header {{
+.exam-title {{
+    font-family: "SimHei", "黑体", "Microsoft YaHei", sans-serif;
+    font-size: 18pt;
+    font-weight: 700;
+    letter-spacing: 1px;
     text-align: center;
-    border-bottom: 1px solid #000000;
-    padding-bottom: 2px;
-    margin-bottom: 4px;
+    margin: 0 0 2px;
 }}
-.paper-title {{ font-size: 12px; font-weight: 800; margin: 0 0 1px 0; color: #000; }}
-.paper-meta {{ font-size: 8.5px; color: #475569; }}
-.section-title {{
-    font-size: 10.5px;
-    font-weight: 800;
-    color: #000;
-    margin: 3px 0 2px 0;
-    padding-bottom: 1px;
-    border-bottom: 1px solid #cbd5e1;
+.exam-sub {{ text-align: center; font-size: 8.5pt; color: #444; margin-bottom: 8px; }}
+.sec {{
+    font-family: "SimHei", "黑体", "Microsoft YaHei", sans-serif;
+    font-size: 10.5pt;
+    color: #1b4b9e;
+    margin: 9px 0 2px;
+    line-height: 1.75;
+    break-after: avoid;
 }}
-.q-card {{
-    break-inside: auto;
-    margin-bottom: 2px;
-    padding: 1px 0;
-    border-bottom: 0.5px solid #e2e8f0;
-}}
-.q-card-solution {{ }}
-.q-block {{ }}
-.q-head {{
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 6px;
-    margin-bottom: 0;
-}}
-.q-head-num {{ font-weight: 800; font-size: 11px; color: #000; white-space: nowrap; }}
-.q-head-meta {{
-    font-size: 8px;
-    color: #64748b;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 72%;
-    font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-}}
-.q-stem {{ font-size: 10.5px; line-height: 1.3; color: #000; }}
-.q-stem p {{ margin: 0 0 1px 0; }}
-.q-stem p:last-child {{ margin-bottom: 0; }}
-.options-grid {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 1px 12px;
-    margin: 1px 0;
-    font-size: 10px;
-}}
-.opt-item {{ flex: 0 0 calc(50% - 6px); }}
-.opt-item p {{ margin: 0; line-height: 1.3; }}
-.answer-space {{
-    height: 1.0cm;
-    border-top: 1px dashed #94a3b8;
-    margin-top: 2px;
-    break-inside: avoid;
-}}
-table {{
-    border-collapse: collapse;
-    margin: 2px 0;
-    font-size: 10px;
-    text-align: center;
-}}
-table th, table td {{
-    border: 1px solid #cbd5e1;
-    padding: 2px 6px;
-    font-weight: normal;
-}}
-.katex {{ font-size: inherit !important; text-rendering: optimizeLegibility; }}
-.katex-display {{ margin: 0.1em 0 !important; }}
+.sec-name {{ font-weight: 700; }}
+.sec-desc {{ font-weight: 400; }}
+.q {{ margin: 3px 0 5px; break-inside: avoid; }}
+.q-sol {{ margin: 4px 0 6mm; }}
+.q-title {{ line-height: 1.85; }}
+.q-body {{ padding-left: 2.1em; }}
+.q-body p {{ margin: 0; }}
+.q p {{ margin: 0; text-align: left; text-justify: inter-ideograph; }}
+.q-num {{ margin-right: 0.15em; }}
+.opts {{ display: flex; flex-wrap: wrap; margin: 1px 0 0; }}
+.opts-4 .opt {{ width: 25%; }}
+.opts-2 .opt {{ width: 50%; }}
+.opts-1 .opt {{ width: 100%; }}
+.opt p {{ margin: 0; }}
+.katex {{ font-size: 1.03em; }}
+.katex-display {{ margin: 0.15em 0 !important; }}
+.q-src {{ font-size: 9.5pt; color: #1f2937; margin-left: 0.15em; }}
+table {{ border-collapse: collapse; margin: 2px 0; font-size: 10pt; text-align: center; }}
+table th, table td {{ border: 1px solid #ccc; padding: 2px 6px; font-weight: normal; }}
 """
 
     # =========================================================================
@@ -1231,6 +1255,10 @@ table th, table td {{
             # 段②：打印已渲染 DOM（公式已是 KaTeX span，无需再等 JS）
             target_html = rendered_html if rendered else temp_html
             if rendered:
+                # 二次加载会把 KaTeX auto-render 再跑一遍，已渲染的公式被重新解析，
+                # 正文里的半角括号常被吞掉（历史「证明: (1)」印成「证明: 1」的根因）。
+                # 脚本此时已完成使命，打印前统一剔除。
+                rendered = re.sub(r"<script\b[^>]*>.*?</script>", "", rendered, flags=re.S | re.I)
                 with io.open(target_html, "w", encoding="utf-8") as f:
                     f.write(rendered)
             else:

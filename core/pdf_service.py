@@ -311,6 +311,44 @@ class PDFService:
             return list(paper.questions)
         return cls.order_questions_for_print(paper.questions)
 
+    _IMAGE_MIME = {
+        "PNG": "image/png",
+        "JPEG": "image/jpeg",
+        "GIF": "image/gif",
+        "WEBP": "image/webp",
+        "BMP": "image/bmp",
+    }
+
+    @staticmethod
+    def _image_info(path: str) -> tuple[int, int, str, bytes]:
+        """读图片宽高/MIME/原始字节。
+
+        PNG 走 IHDR 直接读（不依赖 Pillow）；其它格式用 Pillow 兜底，
+        避免把 JPG/WebP 当成 PNG 硬编码 MIME 后浏览器/WeasyPrint 不渲染。
+        """
+        raw = Path(path).read_bytes()
+        if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR":
+            iw = int.from_bytes(raw[16:20], "big")
+            ih = int.from_bytes(raw[20:24], "big")
+            if iw <= 0 or ih <= 0:
+                raise ValueError(f"PNG IHDR 宽高非法: {iw}x{ih}")
+            return iw, ih, "image/png", raw
+        from PIL import Image as _PILImage
+        with _PILImage.open(io.BytesIO(raw)) as im:
+            iw, ih = im.size
+            fmt = (im.format or "").upper()
+        mime = PDFService._IMAGE_MIME.get(fmt)
+        if not mime:
+            raise ValueError(f"不支持的图片格式: {fmt or 'unknown'}")
+        if iw <= 0 or ih <= 0:
+            raise ValueError(f"图片宽高非法: {iw}x{ih}")
+        return iw, ih, mime, raw
+
+    @staticmethod
+    def has_stem_img(q) -> bool:
+        """题干是否使用整题裁图（路径或 URL 任一存在）。"""
+        return bool(getattr(q, "stem_img_path", "") or getattr(q, "stem_img", ""))
+
     @staticmethod
     def format_stem_html(q_idx: int, q, num_html: str | None = None) -> str:
         """题干 HTML：有原卷裁图(stem_img)时直接嵌图，否则走文字格式化。
@@ -321,10 +359,11 @@ class PDFService:
         img = getattr(q, "stem_img_path", "") or getattr(q, "stem_img", "")
         if img:
             try:
-                b64 = base64.b64encode(Path(img).read_bytes()).decode("ascii")
+                _iw, _ih, _mime, _raw = PDFService._image_info(img)
+                b64 = base64.b64encode(_raw).decode("ascii")
                 # 裁图本身已含原卷题号，再补一个序号会印出「1.  1. 设…」
                 return (f'<div class="q-stem">'
-                        f'<img src="data:image/png;base64,{b64}" style="max-width:100%;height:auto;">'
+                        f'<img src="data:{_mime};base64,{b64}" style="max-width:100%;height:auto;">'
                         f'</div>')
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"题干图片读取失败，PDF 中该题只能印文字版 {img}: {exc}")
@@ -336,25 +375,31 @@ class PDFService:
 
     @staticmethod
     def format_figure_html(q) -> str:
-        """题干局部插图 HTML（data URI，按宽高比卡 100mm×66mm）。无图返回空串。"""
+        """题干局部插图 HTML（data URI，按宽高比卡 100mm 宽、60/95mm 高）。
+
+        竖图（如 2011 容器剖面）按 95mm 高放，否则缩到 65mm 宽时坐标标注会小于正文；
+        横图卡 60mm 高（真卷单图多在 45~55mm，78mm 会让函数图占掉三分之一页，
+        紧凑版尤其明显）；极端竖长图再压到 80mm 高。
+        """
         fig = getattr(q, "stem_figure_path", "") or ""
         if not fig:
             return ""
         try:
-            with open(fig, "rb") as fh:
-                head = fh.read(33)
-            iw = int.from_bytes(head[16:20], "big")
-            ih = int.from_bytes(head[20:24], "big")
-            max_w, max_h = 100.0, 78.0
-            width_mm = max_w if iw <= 0 or ih <= 0 else min(max_w, max_h * iw / ih)
-            b64 = base64.b64encode(Path(fig).read_bytes()).decode("ascii")
+            iw, ih, mime, raw = PDFService._image_info(fig)
+            max_w, max_h = 100.0, (95.0 if ih > iw else 60.0)
+            if ih > iw and ih / max(iw, 1) > 2.5:
+                max_h = 80.0
+            width_mm = min(max_w, max_h * iw / ih)
+            b64 = base64.b64encode(raw).decode("ascii")
             return (f'<div class="q-figure">'
-                    f'<img src="data:image/png;base64,{b64}" alt="题干插图"'
+                    f'<img src="data:{mime};base64,{b64}" alt="题干插图"'
                     f' style="width:{width_mm:.1f}mm;height:auto;">'
                     f'</div>')
         except Exception as exc:  # noqa: BLE001
             logger.error(f"题干插图读取失败，PDF 中该题只印文字 {fig}: {exc}")
-            return ""
+            return ('<div class="q-figure">'
+                    '<p class="q-note" style="font-size:9px;color:#b00;text-align:center;">'
+                    '（题干插图缺失，请对照原卷）</p></div>')
 
     def format_question_stem(q_idx: int, stem_text: str, num_html: str | None = None) -> str:
         """格式化题干：剥离原有冗余序号，将题号置于首行题干最前列，实现标准试卷流式排版"""
@@ -640,7 +685,7 @@ table th {
                     if ms:
                         score = f"（本题满分 {ms.group(1)} 分）"
                         rest = rest[ms.end():]
-                    if getattr(q, "stem_img_path", "") or getattr(q, "stem_img", ""):
+                    if PDFService.has_stem_img(q):
                         body = PDFService.format_stem_html(idx, q, num_html="")
                         fig_html = ""
                     else:
@@ -662,7 +707,7 @@ table th {
                     # 扫描版整题裁图自带原卷题号，再补本卷题号会印出「(1) 1. 设…」，故只对文字题编号
                     stem = PDFService.format_stem_html(idx, q, num_html=num_html)
                     opts = ""
-                    if getattr(q, "options", None) and not getattr(q, "stem_img", ""):
+                    if getattr(q, "options", None) and not PDFService.has_stem_img(q):
                         opts = self._render_exam_options(q.options)
                     ws = ""
                     if need_blank:
@@ -951,7 +996,7 @@ body.v-workbook .ws-a {{ height: 58mm; }}
         for idx, q in enumerate(self.questions_in_print_order(paper), start=1):
             stem_html = self.format_stem_html(idx, q)
             meta_row = self._build_meta_row(q)
-            options_html = ("" if getattr(q, "stem_img", "") else self._render_options_grid(q.options)) if q.options else ""
+            options_html = ("" if PDFService.has_stem_img(q) else self._render_options_grid(q.options)) if q.options else ""
 
             # 优先使用 AI 名师补全的答案/解析（本地缓存），其次用题库自带
             ai_sol = get_ai_solution(q.id, stem_fp=stem_fingerprint(q))

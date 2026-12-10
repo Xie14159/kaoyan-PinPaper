@@ -160,6 +160,15 @@ def render_question_stem(q) -> None:
         )
         return
     render_stem(q.stem)
+    # 文字题干 + 局部插图（曲线/几何示意图）：不替换题干，也不影响选项渲染
+    fig = getattr(q, "stem_figure", "")
+    if fig:
+        st.markdown(
+            '<div style="text-align:center;margin:4px 0 8px;">'
+            f'<img src="{fig}" loading="lazy" decoding="async"'
+            ' style="max-width:62%;max-height:330px;height:auto;"></div>',
+            unsafe_allow_html=True,
+        )
 
 
 def render_stem(text: str) -> None:
@@ -572,15 +581,16 @@ def save_paper_config() -> None:
 
 # Caching PDF generation so clicking buttons/checkboxes is instantaneous (0ms)
 @st.cache_data(show_spinner="⚡ 正在后台生成高清矢量 PDF 导出流...")
-def get_cached_pdf(paper_id: str, title: str, q_ids: tuple[str, ...], edition_str: str = "real_exam", subject_str: str = "数学一") -> bytes:
+def get_cached_pdf(paper_id: str, title: str, q_ids: tuple[str, ...], edition_str: str = "real_exam", subject_str: str = "数学一", mode_str: str = PaperMode.FULL_10_6_6.value) -> bytes:
     sub = SubjectType(subject_str) if subject_str in [s.value for s in SubjectType] else SubjectType.MATH_1
     sub_loader = get_bank_loader(sub)
     q_items = [sub_loader.questions_by_id[qid] for qid in q_ids if qid in sub_loader.questions_by_id]
+    paper_mode = PaperMode(mode_str) if mode_str in [m.value for m in PaperMode] else PaperMode.FULL_10_6_6
     paper_item = PaperItem(
         title=title,
         paper_id=paper_id,
         subject=sub,
-        mode=PaperMode.FULL_10_6_6,
+        mode=paper_mode,
         questions=q_items,
     )
     edition = PDFEdition(edition_str) if edition_str in [e.value for e in PDFEdition] else PDFEdition.REAL_EXAM
@@ -609,7 +619,7 @@ _eb_pdf_threads_lock = threading.Lock()  # 保护 _eb_pdf_threads 的并发读�
 
 # 排版版本：题号对齐修复后，旧缓存 PDF 会与新代码产出的题序不一致，
 # 文件名带版本号让旧缓存自动失配（旧文件随后台清理逻辑回收），避免用户拿到旧错版 PDF。
-_EB_PDF_LAYOUT_VER = "L3"
+_EB_PDF_LAYOUT_VER = "L4"   # L4: 真题卷式统一版式（紧凑/真题/做题本同源）
 
 
 def _eb_cache_key(sig: str) -> str:
@@ -1417,11 +1427,26 @@ with st.sidebar:
             def _rebuild_paper(qids: list[str], idx: int, total: int) -> PaperItem:
                 qs = [loader.questions_by_id[q] for q in qids if q in loader.questions_by_id]
                 label = f"（{chr(65 + idx)}卷）" if total > 1 else ""
+                # 混合卷特征：22 题里至少 10 道模拟题 + 4 道真题解答题；
+                # 只靠"有没有 year"会误判偶然混了一两道真题的普通卷。
+                _sim_n = sum(1 for q in qs if not str(getattr(q, "year", "")).isdigit())
+                _real_sol_n = sum(
+                    1 for q in qs
+                    if q.question_type == QuestionType.SOLUTION
+                    and str(getattr(q, "year", "")).isdigit()
+                )
+                _is_mix = len(qs) == 22 and _sim_n >= 10 and _real_sol_n >= 4
                 return PaperItem(
-                    title=f"上次生成的{active_sub.value}试卷{label}",
-                    paper_id=f"RESTORED-{active_sub.value}-{idx}",
+                    title=(
+                        f"考研数学{active_sub.value} 全真模考（选填模拟 · 大题真题）{label}"
+                        if _is_mix else f"上次生成的{active_sub.value}试卷{label}"
+                    ),
+                    paper_id=(
+                        f"MIX-{active_sub.value}-RESTORED-{idx}" if _is_mix
+                        else f"RESTORED-{active_sub.value}-{idx}"
+                    ),
                     subject=active_sub,
-                    mode=PaperMode.CUSTOM,
+                    mode=PaperMode.MIX_SIM_REAL if _is_mix else PaperMode.CUSTOM,
                     questions=qs,
                 )
             built = [_rebuild_paper(q, i, len(papers_qids)) for i, q in enumerate(papers_qids) if q]
@@ -2059,6 +2084,7 @@ if active_module == "🎯 智能拼好卷":
             "拼卷规格",
             options=[
                 PaperMode.FULL_10_6_6.value,
+                PaperMode.MIX_SIM_REAL.value,
                 PaperMode.SPRINT_5_3_3.value,
                 PaperMode.BUNDLE_3_PAPERS.value,
                 PaperMode.CUSTOM.value,
@@ -2113,6 +2139,8 @@ if active_module == "🎯 智能拼好卷":
         )
         custom_counts = {}
         custom_category_weights = {}
+        mix_years: list[int] = []
+        mix_wrong_n = 0
         if current_mode == PaperMode.CUSTOM:
             st.markdown("##### 自由题量配置")
             cc1, cc2, cc3 = st.columns(3)
@@ -2139,6 +2167,26 @@ if active_module == "🎯 智能拼好卷":
                     ChapterCategory.LINEAR_ALGEBRA: float(w_linalg),
                     ChapterCategory.PROBABILITY: float(w_prob),
                 }
+        elif current_mode == PaperMode.MIX_SIM_REAL:
+            st.markdown("##### 🧩 混合卷配置")
+            _year_opts = sorted(
+                {int(q.year) for q in raw_questions if str(getattr(q, "year", "")).isdigit()},
+                reverse=True,
+            )
+            _default_years = [y for y in _year_opts if 2021 <= y <= 2026] or _year_opts[:6]
+            mix_years = st.multiselect(
+                "真题年份范围",
+                options=_year_opts,
+                default=_default_years,
+                key=f"p1_mix_years_{current_subject.value}",
+                help="解答题只从这些年份的真题里抽；选择/填空来自模拟题库，不受影响。",
+            )
+            mix_wrong_n = st.slider(
+                "真题错题优先（道）", 0, 4, 2,
+                key=f"p1_mix_wrong_{current_subject.value}",
+                help="最多几道大题优先用错题本里的真题；错题可跨出上方年份范围。",
+            )
+            st.caption("题量固定 10 选择 + 6 填空 + 6 解答；选填取自《880》题库（章节口径与真题一致），解答按真题考频跨年抽取。本卷型强制覆盖全部大纲，上方学科勾选不生效。")
 
     # 自动保存当前拼卷配置到本地文件（每次 rerun 都存，用户改了什么都能记住）
     save_paper_config()
@@ -2315,39 +2363,141 @@ if active_module == "🎯 智能拼好卷":
                     chapter_weights[qt] = {ch: max(0.05, 1.0 + s * (w - 1.0)) for ch, w in chw.items()}
 
             engine = PaperEngine(candidate_pool)
-            req = EngineRequest(
-                title=target_title,
-                subject=current_subject,
-                mode=current_mode,
-                target_chapters=default_target_chapters,
-                enabled_categories=enabled_categories,
-                category_weights=custom_category_weights,
-                type_counts=custom_counts,
-                difficulty_weights=diff_weights,
-                tag_filter=selected_tag,
-                seed=random.randint(1000, 99999),
-                historical_covered_chapters=state_mgr.historical_covered_chapters,
-                historical_seen_question_ids=state_mgr.historical_seen_ids,
-                candidate_question_pool=candidate_pool,
-                priority_pool_ids=wrong_id_set,
-                priority_ratio=effective_ratio,
-                exclude_seen=exclude_seen,
-                chapter_weights=chapter_weights,
-                proof_ids=state_mgr._proof_ids,
-            )
-            if current_mode == PaperMode.BUNDLE_3_PAPERS:
-                bundle = engine.generate_bundle(req, bundle_size=3)
-                st.session_state.current_bundle_p1 = bundle
-                st.session_state.current_paper_p1 = bundle.papers[0]
-                for p in bundle.papers:
-                    state_mgr.record_paper_generation(p.questions)
-                state_mgr.set_last_papers([[q.id for q in p.questions] for p in bundle.papers])
-            else:
-                paper = engine.generate_single_paper(req)
-                st.session_state.current_paper_p1 = paper
-                st.session_state.current_bundle_p1 = None
-                state_mgr.record_paper_generation(paper.questions)
-                state_mgr.set_last_papers([[q.id for q in paper.questions]])
+            _seed = random.randint(1000, 99999)
+            _mix_ok = True
+            if current_mode == PaperMode.MIX_SIM_REAL:
+                # 选填=模拟池，解答=真题池；章节权重固定按历年真题考频（强度 1.0），
+                # 不再叠加"未覆盖章节 3.5 倍"的历史覆盖加成，避免分布被轮次带偏。
+                from core.mixed_paper import (
+                    build_real_pool, build_sim_pool, load_mixed_seen,
+                    pick_real_solutions, save_mixed_seen, solution_quota,
+                )
+                _mix_seen = load_mixed_seen(current_subject.value)
+                _wrong_real = [
+                    q for q in subject_wrong_pool
+                    if str(getattr(q, "year", "")).isdigit()
+                    and q.question_type == QuestionType.SOLUTION
+                ]
+                _real_pool = build_real_pool(
+                    all_questions, mix_years,
+                    include_ids={q.id for q in _wrong_real},
+                )
+                _quota = solution_quota(current_subject, None)
+                _pick = pick_real_solutions(
+                    _real_pool, _quota,
+                    wrong_pool=_wrong_real,
+                    seen_ids=_mix_seen,
+                    chapter_weights=_dist_all.get(current_subject.value, {}).get("解答题", {}),
+                    proof_ids=state_mgr._proof_ids,
+                    rng=random.Random(_seed),
+                    max_wrong=mix_wrong_n,
+                )
+                _sim_pool = build_sim_pool(
+                    all_questions,
+                    seen_ids=_mix_seen,
+                    allowed_chapters={
+                        QuestionType.CHOICE.value: set(
+                            _dist_all.get(current_subject.value, {}).get(QuestionType.CHOICE.value, {})
+                        ),
+                        QuestionType.FILL_BLANK.value: set(
+                            _dist_all.get(current_subject.value, {}).get(QuestionType.FILL_BLANK.value, {})
+                        ),
+                    },
+                )
+                _need_sol = sum(_quota.values())
+                if len(_pick.questions) < _need_sol:
+                    st.error(
+                        f"真题大题不足：需要 {_need_sol} 道，只选到 {len(_pick.questions)} 道。"
+                        "请放宽年份范围，或减少「真题错题优先」。"
+                    )
+                    _mix_ok = False
+                else:
+                    _mix_cw = {
+                        qt: dict(chw)
+                        for qt, chw in _dist_all.get(current_subject.value, {}).items()
+                    }
+                    target_title = f"考研数学{current_subject.value} 全真模考（选填模拟 · 大题真题）"
+                    req = EngineRequest(
+                        title=target_title,
+                        subject=current_subject,
+                        mode=current_mode,
+                        target_chapters=default_target_chapters,
+                        enabled_categories=None,
+                        # 固定口径：不考虑难度滑杆与标签筛选，保证与真题风格一致
+                        difficulty_weights={
+                            DifficultyLevel.BASIC: 1.0,
+                            DifficultyLevel.COMPREHENSIVE: 1.0,
+                            DifficultyLevel.ADVANCED: 1.0,
+                        },
+                        tag_filter="全部",
+                        seed=_seed,
+                        historical_covered_chapters=set(),
+                        historical_seen_question_ids=set(),
+                        candidate_question_pool=_sim_pool,
+                        pool_by_type={
+                            QuestionType.CHOICE: _sim_pool,
+                            QuestionType.FILL_BLANK: _sim_pool,
+                            QuestionType.SOLUTION: _pick.questions,
+                        },
+                        priority_pool_ids=set(),
+                        priority_ratio=0.0,
+                        exclude_seen=False,
+                        chapter_weights=_mix_cw,
+                        proof_ids=state_mgr._proof_ids,
+                    )
+                    engine = PaperEngine(_sim_pool)
+                    paper = engine.generate_single_paper(req)
+                    paper.paper_id = f"MIX-{current_subject.value}-{_seed}"
+                    paper.title = target_title
+                    if paper.total_count != 22:
+                        st.error(
+                            f"组卷数量异常：{paper.total_count} 题（应为 22）。"
+                            f"选填池 选择 {sum(1 for q in _sim_pool if q.question_type == QuestionType.CHOICE)} / "
+                            f"填空 {sum(1 for q in _sim_pool if q.question_type == QuestionType.FILL_BLANK)}。"
+                        )
+                        _mix_ok = False
+                    else:
+                        st.session_state.current_paper_p1 = paper
+                        st.session_state.current_bundle_p1 = None
+                        save_mixed_seen(current_subject.value, [q.id for q in paper.questions])
+                        state_mgr.set_last_papers([[q.id for q in paper.questions]])
+                        st.toast(f"已生成：真题大题来自 {len(set(_pick.years))} 个年份"
+                                 f"（错题 {_pick.wrong_used} 道）")
+            if current_mode != PaperMode.MIX_SIM_REAL and _mix_ok:
+                req = EngineRequest(
+                    title=target_title,
+                    subject=current_subject,
+                    mode=current_mode,
+                    target_chapters=default_target_chapters,
+                    enabled_categories=enabled_categories,
+                    category_weights=custom_category_weights,
+                    type_counts=custom_counts,
+                    difficulty_weights=diff_weights,
+                    tag_filter=selected_tag,
+                    seed=_seed,
+                    historical_covered_chapters=state_mgr.historical_covered_chapters,
+                    historical_seen_question_ids=state_mgr.historical_seen_ids,
+                    candidate_question_pool=candidate_pool,
+                    priority_pool_ids=wrong_id_set,
+                    priority_ratio=effective_ratio,
+                    exclude_seen=exclude_seen,
+                    chapter_weights=chapter_weights,
+                    proof_ids=state_mgr._proof_ids,
+                )
+            if current_mode != PaperMode.MIX_SIM_REAL and _mix_ok:
+                if current_mode == PaperMode.BUNDLE_3_PAPERS:
+                    bundle = engine.generate_bundle(req, bundle_size=3)
+                    st.session_state.current_bundle_p1 = bundle
+                    st.session_state.current_paper_p1 = bundle.papers[0]
+                    for p in bundle.papers:
+                        state_mgr.record_paper_generation(p.questions)
+                    state_mgr.set_last_papers([[q.id for q in p.questions] for p in bundle.papers])
+                else:
+                    paper = engine.generate_single_paper(req)
+                    st.session_state.current_paper_p1 = paper
+                    st.session_state.current_bundle_p1 = None
+                    state_mgr.record_paper_generation(paper.questions)
+                    state_mgr.set_last_papers([[q.id for q in paper.questions]])
 
     # 渲染当前生成的试卷
     active_paper: PaperItem | None = st.session_state.get("current_paper_p1")
@@ -2596,7 +2746,7 @@ if active_module == "🎯 智能拼好卷":
             gc1, gc2 = st.columns([1.6, 2.4])
             with gc1:
                 if st.button(
-                    "📦 生成 3 种版式 PDF",
+                    f"📦 生成 {2 if active_paper.mode == PaperMode.MIX_SIM_REAL else 3} 种版式 PDF",
                     type="primary",
                     use_container_width=True,
                     key=f"p1_pdf_gen_{active_paper.paper_id}",
@@ -2606,10 +2756,17 @@ if active_module == "🎯 智能拼好卷":
             with gc2:
                 st.caption("💡 生成约十几秒")
         else:
-            tb1, tb2, tb3 = st.columns(3)
+            _is_mix = active_paper.mode == PaperMode.MIX_SIM_REAL
+            _mode_str = active_paper.mode.value
+            _ncol = 2 if _is_mix else 3
+            _tb_cols = st.columns(_ncol)
+            tb1, tb2 = _tb_cols[0], _tb_cols[1]
+            tb3 = None if _is_mix else _tb_cols[2]
             with tb1:
                 _pdf_real = _safe_pdf_bytes(
-                    active_paper.paper_id, active_paper.title, q_ids_tuple, edition_str=PDFEdition.REAL_EXAM.value, subject_str=current_subject.value
+                    active_paper.paper_id, active_paper.title, q_ids_tuple,
+                    edition_str=PDFEdition.REAL_EXAM.value,
+                    subject_str=current_subject.value, mode_str=_mode_str,
                 )
                 if _pdf_real:
                     st.download_button(
@@ -2622,7 +2779,9 @@ if active_module == "🎯 智能拼好卷":
                     )
             with tb2:
                 _pdf_wb = _safe_pdf_bytes(
-                    active_paper.paper_id, active_paper.title, q_ids_tuple, edition_str=PDFEdition.WORKBOOK_A4.value, subject_str=current_subject.value
+                    active_paper.paper_id, active_paper.title, q_ids_tuple,
+                    edition_str=PDFEdition.WORKBOOK_A4.value,
+                    subject_str=current_subject.value, mode_str=_mode_str,
                 )
                 if _pdf_wb:
                     st.download_button(
@@ -2633,7 +2792,10 @@ if active_module == "🎯 智能拼好卷":
                         use_container_width=True,
                         key=f"p1_down_wb_{active_paper.paper_id}",
                     )
-            with tb3:
+            if _is_mix:
+                st.caption("💡 混合卷只出卷面（选填模拟 · 大题真题），不生成解析版。")
+            if tb3 is not None:
+              with tb3:
                 # 详细解析版：点击下载时才触发 AI 名师补全缺失答案解析（做题阶段不等待）
                 _ai_ready_key = f"p1_ai_ready_{active_paper.paper_id}"
                 _missing_now = [q for q in active_paper.questions if needs_solution(q)]
@@ -2670,7 +2832,9 @@ if active_module == "🎯 智能拼好卷":
                         st.rerun()
                 else:
                     _pdf_sol = _safe_pdf_bytes(
-                        active_paper.paper_id, active_paper.title, q_ids_tuple, edition_str=PDFEdition.SOLUTION.value, subject_str=current_subject.value
+                        active_paper.paper_id, active_paper.title, q_ids_tuple,
+                        edition_str=PDFEdition.SOLUTION.value,
+                        subject_str=current_subject.value, mode_str=_mode_str,
                     )
                     if _pdf_sol:
                         st.download_button(
@@ -2688,16 +2852,20 @@ if active_module == "🎯 智能拼好卷":
             if IS_CLOUD:
                 st.caption("💡 云端无本地归档，请用左侧下载按钮直接存到你的设备。")
             elif st.button("💾 归档到本地试卷库", use_container_width=True, key=f"p1_archive_btn_{active_paper.paper_id}"):
-                with st.spinner("正在生成并归档 3 种版式 PDF..."):
-                    real_pdf = _safe_pdf_bytes(active_paper.paper_id, active_paper.title, q_ids_tuple, edition_str=PDFEdition.REAL_EXAM.value, subject_str=current_subject.value)
-                    wb_pdf = _safe_pdf_bytes(active_paper.paper_id, active_paper.title, q_ids_tuple, edition_str=PDFEdition.WORKBOOK_A4.value, subject_str=current_subject.value)
-                    sol_pdf = _safe_pdf_bytes(active_paper.paper_id, active_paper.title, q_ids_tuple, edition_str=PDFEdition.SOLUTION.value, subject_str=current_subject.value)
+                _arch_mix = active_paper.mode == PaperMode.MIX_SIM_REAL
+                with st.spinner(f"正在生成并归档 {2 if _arch_mix else 3} 种版式 PDF..."):
+                    real_pdf = _safe_pdf_bytes(active_paper.paper_id, active_paper.title, q_ids_tuple, edition_str=PDFEdition.REAL_EXAM.value, subject_str=current_subject.value, mode_str=active_paper.mode.value)
+                    wb_pdf = _safe_pdf_bytes(active_paper.paper_id, active_paper.title, q_ids_tuple, edition_str=PDFEdition.WORKBOOK_A4.value, subject_str=current_subject.value, mode_str=active_paper.mode.value)
                     p_dir = Path("试卷库")
                     p_dir.mkdir(exist_ok=True)
                     (p_dir / f"{active_paper.paper_id}_真题版试卷.pdf").write_bytes(real_pdf)
                     (p_dir / f"{active_paper.paper_id}_A4做题本.pdf").write_bytes(wb_pdf)
-                    (p_dir / f"{active_paper.paper_id}_详细解析.pdf").write_bytes(sol_pdf)
-                    st.success("✓ 已成功归档 3 种版式 PDF 至 `试卷库/` 文件夹！")
+                    if _arch_mix:
+                        st.success("✓ 已成功归档 2 种版式 PDF 至 `试卷库/` 文件夹（混合卷不出解析版）！")
+                    else:
+                        sol_pdf = _safe_pdf_bytes(active_paper.paper_id, active_paper.title, q_ids_tuple, edition_str=PDFEdition.SOLUTION.value, subject_str=current_subject.value, mode_str=active_paper.mode.value)
+                        (p_dir / f"{active_paper.paper_id}_详细解析.pdf").write_bytes(sol_pdf)
+                        st.success("✓ 已成功归档 3 种版式 PDF 至 `试卷库/` 文件夹！")
 
 
 # -------------------------------------------------------------------------
@@ -3368,7 +3536,7 @@ elif active_module == "📕 我的错题本":
                 _WB_EDITIONS = {
                     "📝 A4 做题本（留白重做）": (PDFEdition.WORKBOOK_A4, "A4做题本"),
                     "📑 详细解析版（带答案解析）": (PDFEdition.SOLUTION, "详细解析"),
-                    "📄 真题版（1:1 卡片）": (PDFEdition.REAL_EXAM, "真题版"),
+                    "📄 真题版（仿真卷）": (PDFEdition.REAL_EXAM, "真题版"),
                 }
                 wp1, wp2, wp3 = st.columns([1.8, 1.3, 2.1])
                 with wp1:

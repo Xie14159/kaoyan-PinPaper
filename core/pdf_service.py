@@ -331,7 +331,30 @@ class PDFService:
                 return (PDFService.format_question_stem(q_idx, q.stem, num_html)
                         + '<p class="q-note" style="font-size:10px;color:#b00;">'
                           '（原卷题干图未能嵌入，公式可能走形，请对照纸质卷）</p>')
-        return PDFService.format_question_stem(q_idx, q.stem, num_html)
+        html = PDFService.format_question_stem(q_idx, q.stem, num_html)
+        return html + PDFService.format_figure_html(q)
+
+    @staticmethod
+    def format_figure_html(q) -> str:
+        """题干局部插图 HTML（data URI，按宽高比卡 100mm×66mm）。无图返回空串。"""
+        fig = getattr(q, "stem_figure_path", "") or ""
+        if not fig:
+            return ""
+        try:
+            with open(fig, "rb") as fh:
+                head = fh.read(33)
+            iw = int.from_bytes(head[16:20], "big")
+            ih = int.from_bytes(head[20:24], "big")
+            max_w, max_h = 100.0, 78.0
+            width_mm = max_w if iw <= 0 or ih <= 0 else min(max_w, max_h * iw / ih)
+            b64 = base64.b64encode(Path(fig).read_bytes()).decode("ascii")
+            return (f'<div class="q-figure">'
+                    f'<img src="data:image/png;base64,{b64}" alt="题干插图"'
+                    f' style="width:{width_mm:.1f}mm;height:auto;">'
+                    f'</div>')
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"题干插图读取失败，PDF 中该题只印文字 {fig}: {exc}")
+            return ""
 
     def format_question_stem(q_idx: int, stem_text: str, num_html: str | None = None) -> str:
         """格式化题干：剥离原有冗余序号，将题号置于首行题干最前列，实现标准试卷流式排版"""
@@ -442,6 +465,18 @@ body {
 .q-stem p:last-child {
     margin-bottom: 0;
 }
+/* 题干局部插图：居中、限宽限高，避免挤掉选项或翻页 */
+.q-figure {
+    text-align: center;
+    margin: 5px 0 3px 0;
+    page-break-inside: avoid;
+}
+.q-figure img {
+    display: block;
+    margin: 0 auto;
+    height: auto;
+    max-width: 100%;
+}
 
 /* 选项网格 */
 .options-grid {
@@ -547,173 +582,27 @@ table th {
 """
 
     # =========================================================================
-    # 1. 模考/真题版 HTML
+    # 1. 统一真题卷式 HTML（真题版 / 紧凑版 / A4 做题本：同一版式，三种留白）
     # =========================================================================
-    def _build_real_exam_html(self, paper: PaperItem) -> str:
-        sub_cn, _ = self._get_subject_info(paper.subject)
+    _VARIANT_META = {
+        # variant: (标题后缀, 页脚后缀, body class)
+        "compact": ("错题复习卷", "错题复习卷", "v-compact"),
+        "exam": ("真题重做卷", "真题重做卷", "v-exam"),
+        "workbook": ("A4 做题本", "A4 做题本", "v-workbook"),
+    }
 
-        # 整卷真题与解析版共用同一题序真源：卷面本就是"选择→填空→解答"，
-        # 稳定排序对已分组输入是恒等变换；对乱序拼卷则保证题号与答案版一致。
-        _print_qs = self.questions_in_print_order(paper)
-        choices = [q for q in _print_qs if q.question_type == QuestionType.CHOICE]
-        fills = [q for q in _print_qs if q.question_type == QuestionType.FILL_BLANK]
-        solutions = [q for q in _print_qs if q.question_type == QuestionType.SOLUTION]
+    def _build_exam_style_html(self, paper: PaperItem, variant: str = "compact") -> str:
+        """真题卷版式：居中大标题、蓝色题型栏、(n) 连续编号、(A)(B)(C)(D) 选项、
+        解答题 (n) 独立成行 + 缩进题干，题号后标注「（2019 年第 21 题）」。
 
-        blocks: list[str] = []
-        q_idx = 1
+        variant 只影响留白，不改排版逻辑：
+          compact  —— 错题复习卷：几乎不留白，一页多题；
+          exam     —— 真题重做卷：每题下方留中等作答区；
+          workbook —— A4 做题本：题目下方留大片演算区。
+        """
+        variant = variant if variant in self._VARIANT_META else "compact"
+        title_suffix, foot_suffix, body_cls = self._VARIANT_META[variant]
 
-        if choices:
-            blocks.append(f'<div class="section-title">一、选择题（共 {len(choices)} 题，每题 5 分，共 {len(choices)*5} 分）</div>')
-            for q in choices:
-                stem_html = self.format_stem_html(q_idx, q)
-                options_html = ("" if getattr(q, "stem_img", "") else self._render_options_grid(q.options))
-                blocks.append(f"""
-                <div class="q-card">
-                    <div class="q-stem">{stem_html}</div>
-                    {options_html}
-                </div>
-                """)
-                q_idx += 1
-
-        if fills:
-            blocks.append(f'<div class="section-title">二、填空题（共 {len(fills)} 题，每题 5 分，共 {len(fills)*5} 分）</div>')
-            for q in fills:
-                stem_html = self.format_stem_html(q_idx, q)
-                blocks.append(f"""
-                <div class="q-card">
-                    <div class="q-stem">{stem_html}</div>
-                </div>
-                """)
-                q_idx += 1
-
-        if solutions:
-            blocks.append(f'<div class="section-title">三、解答题（共 {len(solutions)} 题，共 70 分）</div>')
-            for q in solutions:
-                stem_html = self.format_stem_html(q_idx, q)
-                blocks.append(f"""
-                <div class="q-card">
-                    <div class="q-stem">{stem_html}</div>
-                </div>
-                """)
-                q_idx += 1
-
-        body_content = "\n".join(blocks)
-        katex_head = self._get_katex_headers()
-        common_css = self._get_common_css()
-        _paper_kind = (
-            "全真模考（选填模拟 · 大题真题）"
-            if paper.mode == PaperMode.MIX_SIM_REAL else "模拟试卷"
-        )
-
-        return f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<title>2026 年考研数学{sub_cn}全真模拟试卷</title>
-{katex_head}
-<style>
-{common_css}
-</style>
-</head>
-<body>
-
-<div class="paper-header">
-    <div class="paper-title">2026 年全国硕士研究生招生考试数学（{sub_cn}）{_paper_kind}</div>
-    <div class="paper-meta">考试时间: 180 分钟 · 满分: 150 分 · 共 {paper.total_count} 题 · 卷号: {paper.paper_id}</div>
-</div>
-
-{body_content}
-
-</body>
-</html>"""
-
-    # =========================================================================
-    # 2. A4 做题本版 HTML (纯留白无框线无注释)
-    # =========================================================================
-    def _build_workbook_html(self, paper: PaperItem) -> str:
-        sub_cn, _ = self._get_subject_info(paper.subject)
-
-        _print_qs = self.questions_in_print_order(paper)  # 统一题序（与解析版/紧凑版一致）
-        choices = [q for q in _print_qs if q.question_type == QuestionType.CHOICE]
-        fills = [q for q in _print_qs if q.question_type == QuestionType.FILL_BLANK]
-        solutions = [q for q in _print_qs if q.question_type == QuestionType.SOLUTION]
-
-        blocks: list[str] = []
-        q_idx = 1
-
-        if choices:
-            blocks.append(f'<div class="section-title">一、选择题（共 {len(choices)} 题）</div>')
-            for q in choices:
-                stem_html = self.format_stem_html(q_idx, q)
-                options_html = ("" if getattr(q, "stem_img", "") else self._render_options_grid(q.options))
-                workspace = '<div class="workspace-box wb-choice-box"></div>'
-                blocks.append(f"""
-                <div class="q-card">
-                    <div class="q-stem">{stem_html}</div>
-                    {options_html}
-                    {workspace}
-                </div>
-                """)
-                q_idx += 1
-
-        if fills:
-            blocks.append(f'<div class="section-title">二、填空题（共 {len(fills)} 题）</div>')
-            for q in fills:
-                stem_html = self.format_stem_html(q_idx, q)
-                workspace = '<div class="workspace-box wb-fill-box"></div>'
-                blocks.append(f"""
-                <div class="q-card">
-                    <div class="q-stem">{stem_html}</div>
-                    {workspace}
-                </div>
-                """)
-                q_idx += 1
-
-        if solutions:
-            blocks.append(f'<div class="section-title">三、解答题（共 {len(solutions)} 题）</div>')
-            for q in solutions:
-                stem_html = self.format_stem_html(q_idx, q)
-                workspace = '<div class="workspace-box wb-solution-box"></div>'
-                blocks.append(f"""
-                <div class="q-card">
-                    <div class="q-stem">{stem_html}</div>
-                    {workspace}
-                </div>
-                """)
-                q_idx += 1
-
-        body_content = "\n".join(blocks)
-        katex_head = self._get_katex_headers()
-        common_css = self._get_common_css()
-
-        return f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<title>2026 年考研数学{sub_cn} A4 留白做题本</title>
-{katex_head}
-<style>
-{common_css}
-</style>
-</head>
-<body>
-
-<div class="paper-header">
-    <div class="paper-title">考研数学《880》A4 留白做题本（数学{sub_cn}）</div>
-    <div class="paper-meta">全卷留白演算空间 · 适合 iPad 导题与 A4 打印刷题 · 卷号: {paper.paper_id}</div>
-</div>
-
-{body_content}
-
-</body>
-</html>"""
-
-    # =========================================================================
-    # 2b. 紧凑打印版 HTML（2026-12-10 改版：仿真题卷版式）
-    # =========================================================================
-    def _build_compact_html(self, paper: PaperItem) -> str:
-        """紧凑打印版：按全国统考真题卷版式排——大标题、蓝色题型栏、(1)(2) 连续编号、
-        四列选项；不逐题印元信息，题库 ID 集中在卷末对照表，保留“打印后回系统定位”的能力。"""
         sub_cn, _ = self._get_subject_info(paper.subject)
         created = ""
         try:
@@ -728,6 +617,7 @@ table th {
             (QuestionType.SOLUTION, "三", "解答题", "解答应写出文字说明、证明过程或演算步骤。"),
         ]
 
+        need_blank = variant != "compact"
         ordered = self.questions_in_print_order(paper)
         blocks: list[str] = []
         idx = 1
@@ -741,7 +631,7 @@ table th {
             )
             for q in group:
                 if qtype == QuestionType.SOLUTION:
-                    # 大题照真题卷两行式：(15)（本题满分 10 分） / 缩进后的题干
+                    # 大题照真题卷两行式：(15)（2019 年第 21 题） / 缩进后的题干
                     raw = str(getattr(q, "stem", "") or "")
                     m = re.match(r"^\s*\d+\s*[.．、]\s*", raw)
                     rest = raw[m.end():] if m else raw
@@ -752,48 +642,69 @@ table th {
                         rest = rest[ms.end():]
                     if getattr(q, "stem_img_path", "") or getattr(q, "stem_img", ""):
                         body = PDFService.format_stem_html(idx, q, num_html="")
+                        fig_html = ""
                     else:
                         body = PDFService.format_question_stem(idx, rest, num_html="")
+                        fig_html = PDFService.format_figure_html(q)
                     body = PDFService.newlines_to_br(body)
                     src = PDFService._exam_no_tag(q)
                     meta = " · ".join(x for x in [src, score.strip("（）")] if x)
                     meta_html = f'<span class="q-src">（{meta}）</span>' if meta else ""
+                    blank = '<div class="ws ws-a"></div>' if need_blank else ""
                     blocks.append(
                         f'<div class="q q-sol"><div class="q-title">({idx}){meta_html}</div>'
-                        f'<div class="q-body">{body}</div></div>'
+                        f'<div class="q-body">{body}{fig_html}</div>{blank}</div>'
                     )
                 else:
                     src = PDFService._exam_no_tag(q)
                     src_html = f'<span class="q-src">（{src}）</span>' if src else ""
                     num_html = f'<span class="q-num">({idx})</span>{src_html}'
+                    # 扫描版整题裁图自带原卷题号，再补本卷题号会印出「(1) 1. 设…」，故只对文字题编号
                     stem = PDFService.format_stem_html(idx, q, num_html=num_html)
                     opts = ""
                     if getattr(q, "options", None) and not getattr(q, "stem_img", ""):
                         opts = self._render_exam_options(q.options)
-                    blocks.append(f'<div class="q">{stem}{opts}</div>')
+                    ws = ""
+                    if need_blank:
+                        ws = ('<div class="ws ws-f"></div>' if qtype == QuestionType.FILL_BLANK
+                              else '<div class="ws ws-s"></div>')
+                    blocks.append(f'<div class="q">{stem}{opts}{ws}</div>')
                 idx += 1
 
         katex_head = self._get_katex_headers()
-        css = self._get_compact_css(sub_cn, created)
+        css = self._get_exam_style_css(sub_cn, variant)
         return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>今日错题紧凑版 · 考研数学{sub_cn}</title>
+<title>考研数学{sub_cn} · {title_suffix}</title>
 {katex_head}
 <style>
 {css}
 </style>
 </head>
-<body>
+<body class="{body_cls}">
 
-<div class="exam-title">考研数学{sub_cn} · 错题复习卷</div>
+<div class="exam-title">考研数学{sub_cn} · {title_suffix}</div>
 <div class="exam-sub">共 {len(paper.questions)} 题 · {created} · 卷号: {html.escape(paper.paper_id)}</div>
 
 {"".join(blocks)}
 
 </body>
 </html>"""
+
+    # 三个版式入口：同一套排版，只有留白差异
+    def _build_real_exam_html(self, paper: PaperItem) -> str:
+        """真题版：仿真题卷，题下留中等作答区。"""
+        return self._build_exam_style_html(paper, variant="exam")
+
+    def _build_workbook_html(self, paper: PaperItem) -> str:
+        """A4 做题本：同一套真题卷版式，题下留大片演算区。"""
+        return self._build_exam_style_html(paper, variant="workbook")
+
+    def _build_compact_html(self, paper: PaperItem) -> str:
+        """紧凑打印版：几乎不留白，一页多题省纸。"""
+        return self._build_exam_style_html(paper, variant="compact")
 
     # ---- 原卷题号（用于在卷面标注“某年第几题”） ----
     _EXAM_NO_CACHE: dict | None = None
@@ -841,14 +752,16 @@ table th {
             items.append(f'<div class="opt">{PDFService.format_math_text(text)}</div>')
         return f'<div class="opts opts-{cols}">' + "".join(items) + "</div>"
 
-    def _get_compact_css(self, sub_cn: str, created: str) -> str:
-        """紧凑版专属 CSS：仿真题卷（宋体正文 + 蓝色题型栏 + 四列选项），仍保持省纸。"""
+    def _get_exam_style_css(self, sub_cn: str, variant: str = "compact") -> str:
+        """真题卷版式 CSS：三种留白由 body.v-* 控制，其余完全共用。"""
+        variant = variant if variant in self._VARIANT_META else "compact"
+        foot_suffix = self._VARIANT_META[variant][1]
         return f"""
 @page {{
     size: A4 portrait;
     margin: 13mm 15mm 12mm 15mm;
     @bottom-center {{
-        content: "考研数学{sub_cn} · 错题复习卷 · 第 " counter(page) " 页 / 共 " counter(pages) " 页";
+        content: "考研数学{sub_cn} · {foot_suffix} · 第 " counter(page) " 页 / 共 " counter(pages) " 页";
         font-family: "SimSun", "宋体", serif;
         font-size: 8pt;
         color: #666;
@@ -901,8 +814,22 @@ body {{
 .katex {{ font-size: 1.03em; }}
 .katex-display {{ margin: 0.15em 0 !important; }}
 .q-src {{ font-size: 9.5pt; color: #1f2937; margin-left: 0.15em; }}
+.q-figure {{ text-align: center; margin: 4px 0 2px; break-inside: avoid; }}
+.q-figure img {{ display: block; margin: 0 auto; height: auto; max-width: 100%; }}
 table {{ border-collapse: collapse; margin: 2px 0; font-size: 10pt; text-align: center; }}
 table th, table td {{ border: 1px solid #ccc; padding: 2px 6px; font-weight: normal; }}
+
+/* 留白：compact 不留，exam 中等，workbook 大块 */
+.ws {{ width: 100%; }}
+body.v-compact .ws {{ display: none; }}
+body.v-exam .q-sol {{ margin-bottom: 3mm; }}
+body.v-exam .ws-s {{ height: 6mm; }}
+body.v-exam .ws-f {{ height: 10mm; }}
+body.v-exam .ws-a {{ height: 26mm; }}
+body.v-workbook .q-sol {{ margin-bottom: 4mm; }}
+body.v-workbook .ws-s {{ height: 13mm; }}
+body.v-workbook .ws-f {{ height: 20mm; }}
+body.v-workbook .ws-a {{ height: 58mm; }}
 """
 
     # =========================================================================

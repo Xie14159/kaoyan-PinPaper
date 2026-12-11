@@ -15,6 +15,7 @@ import json
 import os
 import random
 import re
+import sys
 import threading
 import time
 import uuid
@@ -591,7 +592,25 @@ try:
     _EB_PDF_DIR.mkdir(parents=True, exist_ok=True)
 except Exception:
     pass
+# 上次进程被杀留下的 .tmp 永远不会被 replace 成正式文件：启动时清掉 10 分钟前的残留，
+# 避免它们占空间、也避免被误判成“正在生成”。
+try:
+    _now_ts = time.time()
+    for _stale_tmp in _EB_PDF_DIR.glob("*.tmp"):
+        try:
+            # 本进程自己的 .tmp 不删：可能有另一个 worker 正在写（同进程多版式并发）
+            if f".{os.getpid()}_" in _stale_tmp.name:
+                continue
+            if _now_ts - _stale_tmp.stat().st_mtime > 600:
+                _stale_tmp.unlink()
+        except Exception:
+            pass
+except Exception:
+    pass
 _eb_pdf_threads: dict = {}  # (sig, edition) -> thread，进程级防重复启动
+_eb_pdf_started: dict = {}  # (sig, edition) -> 本轮启动时间戳，看门狗判超时用
+_eb_pdf_gen: dict = {}  # (sig, edition) -> 代次；手动重生成 +1，旧线程落盘前自检作废
+_eb_pdf_force_at: dict = {}  # (sig, edition) -> 上次手动强制重生成时间，防连点
 _eb_pdf_threads_lock = threading.Lock()  # 保护 _eb_pdf_threads 的并发读写
 _eb_pdf_retry_busy: set = set()  # 正在执行重试清理的 (sig, edition)，防多会话并发点击叠加
 
@@ -609,6 +628,57 @@ def _eb_pdf_file(sig: str, edition: str) -> Path:
     return _EB_PDF_DIR / f"{_eb_cache_key(sig)}_{edition}.pdf"
 
 
+_FITZ_STATE = {"checked": False, "ok": False}
+_FITZ_LOCK = threading.Lock()
+
+
+def _fitz_available() -> bool:
+    """PyMuPDF 是否可用（进程内只探测一次，双检锁防多线程重复导入）。
+
+    requirements.txt 早期漏登记 PyMuPDF：新机器按 requirements 装完就没有 fitz。
+    旧实现在深度校验处 `except: return False`，会把**已经生成成功**的 PDF 一律判成坏文件，
+    于是下载按钮永远不出现 —— 表现就是“一直卡在生成中”，重启服务、重启电脑都治不好。
+    所以缺依赖时必须降级为更严格的头部/尾部结构校验，而不是否定产物本身。
+    """
+    if not _FITZ_STATE["checked"]:
+        with _FITZ_LOCK:
+            if not _FITZ_STATE["checked"]:
+                _FITZ_STATE["checked"] = True
+                try:
+                    import fitz  # noqa: F401
+                    _FITZ_STATE["ok"] = True
+                except Exception as ex:
+                    _FITZ_STATE["ok"] = False
+                    print(f"[EB_PDF] PyMuPDF(fitz) 不可用，PDF 校验降级为结构检查: {ex}",
+                          file=sys.stderr)
+    return _FITZ_STATE["ok"]
+
+
+def _eb_pdf_struct_ok(path: Path, size: int) -> bool:
+    """不依赖 PyMuPDF 的结构校验：头部 + 尾部 + startxref 偏移量必须落在文件内。
+
+    比“只看头尾”强一档：渲染中途被截断、但对齐到旧 EOF 的文件，
+    startxref 偏移通常会越界，能被这里拦住（DS/Claude 一轮 P1）。
+    尾部读 8KB：增量更新的 PDF 尾部可能有大段注释，4KB 会把 startxref 切出去。
+    解析失败（非数字 token，如某些 xref stream 写法）时退化为“头尾成立即放行”，
+    宁可放行也不误拒合法 PDF。
+    """
+    try:
+        with path.open("rb") as f:
+            if f.read(5) != b"%PDF-":
+                return False
+            f.seek(max(0, size - 8192))
+            tail = f.read().rstrip()
+        if not tail.endswith(b"%%EOF") or b"startxref" not in tail:
+            return False
+        _seg = tail.rsplit(b"startxref", 1)[-1].split()
+        if _seg and _seg[0].isdigit():
+            return int(_seg[0]) < size
+        return True
+    except Exception:
+        return False
+
+
 def _eb_pdf_is_complete(path: Path) -> bool:
     """完整 PDF：>1KB 且以 %PDF- 开头。worker 先写 .tmp 再原子 replace，正常不会出现半成品；
     这里再做一次防御，避免历史残留/异常退出留下 0 字节文件被下载或归档。"""
@@ -618,17 +688,21 @@ def _eb_pdf_is_complete(path: Path) -> bool:
         _sz = path.stat().st_size
         if _sz < 1024:
             return False
-        with path.open("rb") as f:
-            if f.read(5) != b"%PDF-":
-                return False
-            f.seek(max(0, _sz - 2048))
-            _tail = f.read().rstrip()
-            if not _tail.endswith(b"%%EOF") or b"startxref" not in _tail:
-                return False
+        if not _eb_pdf_struct_ok(path, _sz):
+            return False
+        if not _fitz_available():
+            # 降级模式下把体积门槛抬高：真实单题 PDF 也 >100KB，
+            # 8KB 以下基本是截断/空壳，不能放行给用户下载。
+            return _sz >= 8 * 1024
         # 再做一次结构解析，拦掉“尾部有旧 EOF 的截断文件”
         import fitz
-        with fitz.open(path) as _doc:
-            return _doc.page_count > 0
+        try:
+            with fitz.open(path) as _doc:
+                return _doc.page_count > 0
+        except Exception as _ex:
+            # 文件能过结构校验，但 PyMuPDF 打不开：记录但不轻易判死
+            print(f"[EB_PDF] PyMuPDF 解析失败（按结构校验放行）{path.name}: {_ex}", file=sys.stderr)
+            return True
     except Exception:
         return False
 
@@ -692,9 +766,20 @@ def _eb_effective_missing(qs) -> list:
 
 def _gen_eb_pdf_worker(sig, q_items, paper_id, title, subject_str, edition_str,
                        preserve_order: bool = False,
-                       mode_str: str = PaperMode.FULL_10_6_6.value) -> None:
+                       mode_str: str = PaperMode.FULL_10_6_6.value,
+                       gen: int = 0) -> None:
     """后台线程：纯函数渲染 PDF 写文件（不碰 st / session_state / cache_data）。
-    成功后清理同 edition 其它 sig 的旧文件；失败写 .err 文件。"""
+
+    成功后清理同 edition 其它 sig 的旧文件；失败写 .err 文件。
+    `gen` 是本轮代次：手动“重新生成”会让代次 +1，旧线程落盘前发现代次过期就
+    丢弃自己的产物与错误，绝不覆盖新一轮的结果（DS/Claude 一轮共同 P0）。
+    """
+    key = (sig, edition_str)
+
+    def _gen_is_current() -> bool:
+        with _eb_pdf_threads_lock:
+            return _eb_pdf_gen.get(key, 0) == gen
+
     try:
         ed = PDFEdition(edition_str)
         sub = SubjectType(subject_str) if subject_str in [x.value for x in SubjectType] else SubjectType.MATH_1
@@ -705,9 +790,22 @@ def _gen_eb_pdf_worker(sig, q_items, paper_id, title, subject_str, edition_str,
         pdf = PDFService().render_pdf_bytes(paper_item, edition=ed)
         target = _eb_pdf_file(sig, edition_str)
         # 用字符串拼接而不是 with_suffix：edition 若将来出现点号（如 a4.v2），with_suffix 会替换错段
-        tmp = target.parent / (target.name + ".tmp")
+        # .tmp 名带进程号+线程号：手动“重新生成”时允许旧线程仍在跑，两者不会互踩同一个临时文件
+        tmp = target.parent / f"{target.name}.{os.getpid()}_{threading.get_ident()}.tmp"
         tmp.write_bytes(pdf)
-        tmp.replace(target)
+        # 代次校验与 replace 必须在同一把锁内完成：否则 force 可以在“校验通过”和
+        # “replace”之间把代次 +1 并删掉新产物，旧线程随后又把旧内容写回去。
+        with _eb_pdf_threads_lock:
+            if _eb_pdf_gen.get(key, 0) != gen:
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+                return
+            tmp.replace(target)
+        # 代次已过期的线程连“清理旧文件”都不做：否则它可能把新代次刚生成的文件删掉
+        if not _gen_is_current():
+            return
         # 只清理同一 sig 族的旧文件：每日错题/错题拼卷 sig 无下划线（族=""，保持历史全局互清），
         # 到期真题 rvdue_ 前缀独立成族，避免多入口共用缓存目录时互相删除对方 PDF（DS 一轮 P1-1）。
         _fam = _eb_sig_family(sig)
@@ -745,12 +843,15 @@ def _gen_eb_pdf_worker(sig, q_items, paper_id, title, subject_str, edition_str,
                 except Exception:
                     pass
         err = _eb_pdf_err_file(sig, edition_str)
-        if err.exists():
+        if err.exists() and _gen_is_current():
             try:
                 err.unlink()
             except Exception:
                 pass
     except Exception as ex:
+        # 代次过期说明这是上一轮的失败，不能污染新一轮的错误状态
+        if not _gen_is_current():
+            return
         try:
             _eb_pdf_err_file(sig, edition_str).write_text(str(ex), encoding="utf-8")
         except Exception as log_ex:
@@ -770,15 +871,21 @@ def _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, edition_str,
         th = _eb_pdf_threads.get(key)
         if th is not None and not th.is_alive():
             _eb_pdf_threads.pop(key, None)  # 清理已结束线程，防字典无限增长
+            _eb_pdf_started.pop(key, None)
             th = None
         if th is None:
+            _eb_pdf_gen[key] = _eb_pdf_gen.get(key, 0) + 1
+            gen = _eb_pdf_gen[key]
             th = threading.Thread(
                 target=_gen_eb_pdf_worker,
                 args=(sig, list(q_items), paper_id, title, subject_str, edition_str,
-                      preserve_order, mode_str),
+                      preserve_order, mode_str, gen),
                 daemon=True,
             )
             _eb_pdf_threads[key] = th
+            # started 必须在 start() 之前写：否则线程已进入调度、看门狗先读到 t0=None，
+            # 会把“刚启动”当成“0 秒”反复重置计时（两轮审核共同指出的竞态）。
+            _eb_pdf_started[key] = time.time()
             th.start()
     return False
 
@@ -810,28 +917,141 @@ def _eb_panel_pending(sig: str, editions: tuple[str, ...]) -> bool:
     return False
 
 
-def _eb_poll_timeout(sig: str, editions: tuple[str, ...], seconds: float = 300.0) -> None:
-    """线程崩溃兜底：超过 5 分钟既无 PDF 也无 .err，就写超时错误，避免永久轮询。"""
-    missing = [
-        ed for ed in editions
-        if not _eb_pdf_is_complete(_eb_pdf_file(sig, ed)) and not _eb_pdf_err_file(sig, ed).exists()
-    ]
-    key = f"_eb_poll_since_{sig}_{hashlib.md5('|'.join(editions).encode('utf-8')).hexdigest()[:6]}"
-    if not missing:
-        st.session_state.pop(key, None)
-        return
-    t0 = st.session_state.get(key)
-    if t0 is None:
-        st.session_state[key] = time.time()
-        return
-    if time.time() - t0 < seconds:
-        return
-    for ed in missing:
+# 单版式超过这个时间仍无产物就判卡死：正常 5~10 秒出 PDF，留足冷启动余量。
+_EB_STALL_SECONDS = 240.0
+# 线程刚启动/刚结束的宽限：避免在“马上就好”的窗口里误写失败
+_EB_THREAD_GRACE = 3.0
+_EB_WATCHDOG_VER = "R3"  # 自愈轮询版本号：面板上可见，用来确认客户端跑的是新代码
+
+
+def _eb_thread_alive(sig: str, edition: str) -> bool:
+    with _eb_pdf_threads_lock:
+        th = _eb_pdf_threads.get((sig, edition))
+        return bool(th is not None and th.is_alive())
+
+
+def _eb_elapsed(sig: str, edition: str) -> float:
+    """该版式本轮已等待秒数；没有启动记录时返回 0。"""
+    with _eb_pdf_threads_lock:
+        t0 = _eb_pdf_started.get((sig, edition))
+    return max(0.0, time.time() - t0) if t0 else 0.0
+
+
+def _eb_pending_elapsed(sig: str, editions: tuple[str, ...]) -> int:
+    return int(max([_eb_elapsed(sig, ed) for ed in editions] or [0.0]))
+
+
+def _eb_write_err(sig: str, edition: str, msg: str, gen: int | None = None) -> None:
+    """原子写 .err：先写唯一临时名再 replace，避免并发时读到半截文本。
+
+    `gen` 非空时在同一把锁内校验代次：手动“重新生成”已把代次 +1 的情况下，
+    旧看门狗不得把刚清掉的错误再写回来（DS 三轮指出的最后一条非产物写路径）。
+    """
+    key = (sig, edition)
+    path = _eb_pdf_err_file(sig, edition)
+    tmp = path.parent / f"{path.name}.{os.getpid()}_{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(msg, encoding="utf-8")
+        with _eb_pdf_threads_lock:
+            if gen is not None and _eb_pdf_gen.get(key, 0) != gen:
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+                return
+            tmp.replace(path)
+    except Exception:
         try:
-            _eb_pdf_err_file(sig, ed).write_text("生成超时（5 分钟无响应），请重试", encoding="utf-8")
+            tmp.unlink()
         except Exception:
             pass
-    st.session_state.pop(key, None)
+
+
+def _eb_check_stalled(sig: str, editions: tuple[str, ...]) -> None:
+    """看门狗：产物/错误/线程都没进展时兜底写 .err，绝不允许页面永久转圈。
+
+    旧实现只在主脚本里调 `_eb_poll_timeout`，而 3 秒轮询跑在 fragment 里；
+    fragment 重跑**不会**重跑主脚本，于是超时判定永远不会被重新求值，
+    页面可以无限显示“生成中”。现在由 fragment 在“补拉线程之后”调用本函数。
+
+    调用前提：本函数只应在 `_ensure_eb_pdf()` 之后调用 —— 那时每个待生成版式
+    要么有活线程、要么刚被重新拉起；因此“没有活线程且无产物无错误”就是真故障，
+    必须报错而不是放过（DS/Claude 一轮共同指出：旧的“无启动记录即跳过”
+    会与 `_ensure_eb_pdf` 清理死线程形成 起线程→秒退→跳过→再起 的活锁）。
+    """
+    for ed in editions:
+        _pdf = _eb_pdf_file(sig, ed)
+        _err = _eb_pdf_err_file(sig, ed)
+        if _eb_pdf_is_complete(_pdf):
+            # 产物已经完整：顺手清掉可能由上一轮误判留下的 .err，避免“有 PDF 还显示失败”
+            if _err.exists():
+                try:
+                    _err.unlink()
+                except Exception:
+                    pass
+            continue
+        if _err.exists():
+            continue
+        # 单次加锁读全三元组，避免 TOCTOU（Claude 一轮 P0-1）
+        with _eb_pdf_threads_lock:
+            th = _eb_pdf_threads.get((sig, ed))
+            t0 = _eb_pdf_started.get((sig, ed))
+            _gen = _eb_pdf_gen.get((sig, ed), 0)
+            alive = bool(th is not None and th.is_alive())
+        if alive:
+            waited = max(0.0, time.time() - t0) if t0 else 0.0
+            if waited < _EB_STALL_SECONDS:
+                continue
+            msg = (f"生成超时（已等待 {int(waited)} 秒仍无产物），已停止等待。"
+                   f"请点“🔄 重新生成”再试；反复失败多半是本机 Chrome/Edge 无头渲染被安全软件拦截。")
+        else:
+            # 宽限期：线程刚 start / 刚跑完、文件系统尚未可见的瞬间，is_alive 可能已 False。
+            # 等满 3 秒再判死，避免把“马上就好”误写成失败（两轮审核共同指出的边界）。
+            if t0 and time.time() - t0 < _EB_THREAD_GRACE:
+                continue
+            msg = ("后台生成线程已退出但没有产物（多为服务重启或渲染进程被杀）。"
+                   "请点“🔄 重新生成”重试。")
+        _eb_write_err(sig, ed, msg, _gen)
+
+
+def _eb_force_regen(sig: str, editions: tuple[str, ...], cooldown: float = 10.0,
+                    panel_level: bool = False) -> bool:
+    """手动重来：摘除线程记录 + 删掉残留产物/错误，下一次 rerun 重新排队。
+
+    Python 无法安全强杀线程，所以不强杀旧线程；改为**代次令牌**失效：
+    每次排队 `_eb_pdf_gen[key] += 1`，旧 worker 落盘前发现自己代次过期就丢弃产物、
+    也不再写 .err —— 否则旧线程可能把新线程刚生成的好文件覆盖掉，
+    或把新一轮刚清掉的错误重新写出来（DS/Claude 一轮共同 P0）。
+    代次 +1 与删文件必须在同一把锁内完成，否则“晚到的 unlink”会删掉新代次刚生成的产物。
+    冷却默认按版式计；面板级按钮用 panel_level=True 走独立键，避免只重置一半版式。
+    """
+    now = time.time()
+    acted = False
+    with _eb_pdf_threads_lock:
+        if panel_level:
+            # 面板级：用 (sig, None) 作键，和任何 edition 字符串都不冲突
+            _pkey = (sig, None)
+            if now - _eb_pdf_force_at.get(_pkey, 0.0) < cooldown:
+                return False
+            _eb_pdf_force_at[_pkey] = now
+        for ed in editions:
+            ck = (sig, ed)
+            if not panel_level:
+                if now - _eb_pdf_force_at.get(ck, 0.0) < cooldown:
+                    continue
+            # 面板级也同步各版式时间戳，保持与单版式重试一致的冷却语义
+            _eb_pdf_force_at[ck] = now
+            _eb_pdf_threads.pop(ck, None)
+            _eb_pdf_started.pop(ck, None)
+            # 代次 +1：让仍在运行的旧 worker 落盘时自动作废
+            _eb_pdf_gen[ck] = _eb_pdf_gen.get(ck, 0) + 1
+            for _p in (_eb_pdf_err_file(sig, ed), _eb_pdf_file(sig, ed)):
+                try:
+                    _p.unlink()
+                except Exception:
+                    pass
+            acted = True
+    return acted
 
 
 def render_eb_pdf_panel(sig: str, qs, paper_id: str, subject_str: str,
@@ -868,19 +1088,37 @@ def render_eb_pdf_panel(sig: str, qs, paper_id: str, subject_str: str,
     _gen_eds = tuple(ed for ed in eds if not (ed == _sol_ed and _sol_blocked))
     _print_n = len([ed for ed in eds if ed != _sol_ed])
 
-    _eb_poll_timeout(sig, _gen_eds)
+    # 注意：这里**不能**先跑看门狗。首帧还没排队，看门狗会把“无活线程”判成故障；
+    # 看门狗只在 fragment 里、`_ensure_eb_pdf()` 之后调用（那时一定有活线程或刚被拉起）。
     pending = _eb_panel_pending(sig, _gen_eds)
 
     if pending:
-        # 只让这个空 fragment 负责轮询；下载区留在主脚本，生成完整页重跑一次即可，
-        # 不在 fragment 里渲染按钮，避免刷新时按钮/状态闪烁。
+        # fragment 每 3 秒做三件事：①补齐/重拉后台线程 ②推进看门狗 ③全部就绪才整页重跑。
+        # 旧版只判断“完成没有”，既不重拉线程也不推进超时，一旦线程丢失就是永久转圈。
         @st.fragment(run_every=3.0)
         def _eb_watch_pending():
+            for _ed in _gen_eds:
+                if _eb_pdf_is_complete(_eb_pdf_file(sig, _ed)) or _eb_pdf_err_file(sig, _ed).exists():
+                    continue
+                _ensure_eb_pdf(sig, q_items, paper_id, title, subject_str, _ed,
+                               preserve_order, mode_str)
+            _eb_check_stalled(sig, _gen_eds)
             if not _eb_panel_pending(sig, _gen_eds):
                 st.rerun()
+                return
+            _waited = _eb_pending_elapsed(sig, _gen_eds)
+            _wait_txt = f"已等待 {_waited} 秒" if _waited > 0 else "正在启动渲染"
+            _slow = " · 比平时慢，可能被安全软件拦截，可点下方重新生成" if _waited >= 60 else ""
+            st.caption(f"⏳ 正在后台生成 PDF…（{_wait_txt}{_slow}，完成后自动出现下载按钮 · 自愈轮询 {_EB_WATCHDOG_VER}）")
 
         _eb_watch_pending()
-        st.caption("⏳ 正在后台生成 PDF…（完成后自动出现下载按钮，可先做题）")
+        if st.button("🔄 重新生成", use_container_width=True, key=f"eb_force_{_kp}",
+                     help="卡住时点这里：清掉本轮残留并重新排队，不会改动你的错题记录。"):
+            # 面板级冷却：三版一起重置，避免只重置一部分导致“点了没反应”
+            if _eb_force_regen(sig, _gen_eds, panel_level=True):
+                st.rerun()
+            else:
+                st.caption("刚重试过，请等 10 秒再点。")
 
     if _print_n:
         st.caption(f"共 {len(q_items)} 题 · {_print_n} 种作答版式同源，仅留白不同")
@@ -948,37 +1186,16 @@ def render_eb_pdf_panel(sig: str, qs, paper_id: str, subject_str: str,
                 help=help_text,
             )
         elif _eb_pdf_err_file(sig, ed).exists():
-            _msg = _eb_pdf_err_file(sig, ed).read_text(encoding="utf-8")[:200]
+            _msg = _eb_pdf_err_file(sig, ed).read_text(encoding="utf-8")[:300]
             st.error(f"{suffix} 生成失败：{_msg}")
             if st.button(f"🔄 重试生成{suffix}", use_container_width=True,
                          key=f"eb_retry_{_kp}_{ed}"):
-                # 先原子占位，防多会话并发点击时两个线程都通过存活检查
-                _retry_key = (sig, ed)
-                with _eb_pdf_threads_lock:
-                    if _retry_key in _eb_pdf_retry_busy:
-                        st.error("该版式正在重试处理中，请稍候。")
-                        return
-                    _eb_pdf_retry_busy.add(_retry_key)
-                    _old_th = _eb_pdf_threads.get(_retry_key)
-                if _old_th is not None and _old_th.is_alive():
-                    _old_th.join(timeout=5.0)
-                    if _old_th.is_alive():
-                        with _eb_pdf_threads_lock:
-                            _eb_pdf_retry_busy.discard(_retry_key)
-                        st.error("上一轮生成线程仍在运行，请稍后再点重试。")
-                        return
-                with _eb_pdf_threads_lock:
-                    _eb_pdf_threads.pop(_retry_key, None)
-                    try:
-                        _eb_pdf_err_file(sig, ed).unlink()
-                    except Exception:
-                        pass
-                    try:
-                        _eb_pdf_file(sig, ed).unlink()  # 清掉可能残留的半成品
-                    except Exception:
-                        pass
-                    _eb_pdf_retry_busy.discard(_retry_key)
-                st.rerun()
+                # 不再要求旧线程先退出：卡在无头浏览器里的线程可能几分钟才超时，
+                # 旧实现会因此把用户挡在“上一轮仍运行，请稍后再点”的死胡同里。
+                if _eb_force_regen(sig, (ed,)):
+                    st.rerun()
+                else:
+                    st.caption("刚重试过，请等 10 秒再点。")
         else:
             st.caption(f"⏳ {suffix} 生成中…（生成完自动出现下载按钮）")
 

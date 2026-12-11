@@ -1151,6 +1151,11 @@ body.v-workbook .ws-a {{ height: 58mm; }}
             shutil.which("chrome"),
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            # 国内大量机器是“仅当前用户”安装，只装在 LOCALAPPDATA；
+            # 旧候选表没有这两条 → 找不到 Chrome 就回退 Edge，Edge 又被策略拦时就会长时间卡住。
+            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%PROGRAMFILES%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe"),
             shutil.which("chromium"),
             shutil.which("chromium-browser"),
             shutil.which("google-chrome"),
@@ -1158,6 +1163,7 @@ body.v-workbook .ws-a {{ height: 58mm; }}
             shutil.which("msedge"),
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
             "/usr/bin/google-chrome",
@@ -1193,8 +1199,18 @@ body.v-workbook .ws-a {{ height: 58mm; }}
                 logger.warning(f"复制 KaTeX 字体到临时目录失败（将退化为浏览器字体缓存）: {ex}")
 
             # --disable-dev-shm-usage：容器内 /dev/shm 很小，不加 chromium 会崩；云端冷启动慢，超时放宽
+            # --user-data-dir 必须指向本次临时目录：用默认配置目录时，如果用户已经开着 Chrome，
+            # 新的 headless 实例会去“接管”已有进程，--dump-dom 永远等不到输出 —— 这是
+            # Windows 上“点了导出一直转圈、重启服务也没用”的典型原因，必须彻底隔离配置目录。
+            profile_dir = os.path.join(tmp_dir, "browser-profile")
+            os.makedirs(profile_dir, exist_ok=True)
             common = ["--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage",
-                      "--disable-extensions", "--no-pdf-header-footer"]
+                      "--disable-extensions", "--no-pdf-header-footer",
+                      f"--user-data-dir={profile_dir}",
+                      "--no-first-run", "--no-default-browser-check",
+                      "--disable-background-networking", "--disable-sync",
+                      "--disable-features=Translate,BackForwardCache",
+                      "--hide-scrollbars", "--mute-audio"]
             dom_url = Path(temp_html).as_uri()
 
             # 段①：dump-dom 等待 JS 渲染（virtual-time-budget 推进虚拟时间直至 KaTeX 完成）
@@ -1205,7 +1221,10 @@ body.v-workbook .ws-a {{ height: 58mm; }}
                 cmd = [browser_exe, hflag, *common, "--virtual-time-budget=30000",
                        "--dump-dom", dom_url]
                 try:
-                    proc = subprocess.run(cmd, capture_output=True, timeout=300)
+                    # 超时 120 秒：正常 3~8 秒完成；大卷（60+ 题）KaTeX 渲染会明显变慢，
+                    # 75 秒曾把这类卷误判为失败，故放宽。页面侧 240 秒看门狗兜底，
+                    # 且旧线程已用代次令牌作废，晚到结果不会覆盖新结果。
+                    proc = subprocess.run(cmd, capture_output=True, timeout=120)
                     out = proc.stdout.decode("utf-8", errors="replace")
                     # 剔除可能混入 stdout 的浏览器日志：从 HTML 文档起始处截取
                     for marker in ("<!DOCTYPE", "<html", "<head"):
@@ -1243,7 +1262,7 @@ body.v-workbook .ws-a {{ height: 58mm; }}
                         [browser_exe, "--headless", *common, f"--print-to-pdf={temp_pdf}", target_html]):
                 try:
                     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, timeout=300)
+                                   stderr=subprocess.DEVNULL, timeout=180)
                     if os.path.exists(temp_pdf) and os.path.getsize(temp_pdf) > 0:
                         return open(temp_pdf, "rb").read()
                 except Exception as ex:

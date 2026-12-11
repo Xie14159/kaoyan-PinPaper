@@ -71,7 +71,8 @@
       "D. 函数 $f(x)$ 有 3 个极值点, 曲线 $y = f(x)$ 有 2 个拐点."
     ],
     "chapter": "第二章 一元函数微分学及其应用",
-    "difficulty": "基础题"
+    "difficulty": "基础题",
+    "stem_figure": "figs/zhenti/2016_s2_f1.png"
   },
   {
     "id": "2016-选-05",

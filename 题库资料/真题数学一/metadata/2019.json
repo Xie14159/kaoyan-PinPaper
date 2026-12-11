@@ -109,7 +109,8 @@
       "D. $r(A)=1,r(\\overline{A})=1.$"
     ],
     "chapter": "第十三章 线性方程组",
-    "difficulty": "综合题"
+    "difficulty": "综合题",
+    "stem_figure": "figs/zhenti/2019_s1_planes.png"
   },
   {
     "id": "2019-选-07",

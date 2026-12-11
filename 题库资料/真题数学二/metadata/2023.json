@@ -143,7 +143,7 @@
       "A. $\\begin{pmatrix} |A|B^{*} & -B^{*}A^{*} \\\\ O & |B|A^{*} \\end{pmatrix}$",
       "B. $\\begin{pmatrix} |A|B^{*} & -A^{*}B^{*} \\\\ O & |B|A^{*} \\end{pmatrix}$",
       "C. $\\begin{pmatrix} |B|A^{*} & -B^{*}A^{*} \\\\ O & |A|B^{*} \\end{pmatrix}$",
-      "D. $\\begin{pmatrix} |B|A^{*} & -A^{*}B^{*} \\\\ O & |A|B \\end{pmatrix}$"
+      "D. $\\begin{pmatrix} |B|A^{*} & -A^{*}B^{*} \\\\ O & |A|B^{*} \\end{pmatrix}$"
     ],
     "chapter": "第八章 矩阵",
     "difficulty": "综合题"

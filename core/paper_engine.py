@@ -45,6 +45,9 @@ class EngineRequest:
     historical_covered_chapters: set[str] = field(default_factory=set)
     historical_seen_question_ids: set[str] = field(default_factory=set)
     candidate_question_pool: list[QuestionItem] | None = None
+    # 按题型分池：键存在时，该题型只从对应池抽（选填=模拟池、解答=真题池）；
+    # 未配置的题型仍走 candidate_question_pool / 全库。空 dict = 不启用（与旧行为一致）。
+    pool_by_type: dict[QuestionType, list[QuestionItem]] = field(default_factory=dict)
     # 错题优先池与占比：每个题型槽位先按 priority_ratio 从错题池抽，剩余用新题补；
     # 任一侧不足时由另一侧自动补齐。ratio<=0 或池为空 → 退化为普通全书抽题。
     priority_pool_ids: set[str] = field(default_factory=set)
@@ -82,7 +85,7 @@ def get_standard_slots(
     has_linalg = ChapterCategory.LINEAR_ALGEBRA in enabled_categories
     has_prob = ChapterCategory.PROBABILITY in enabled_categories
 
-    if mode in (PaperMode.FULL_10_6_6, PaperMode.BUNDLE_3_PAPERS):
+    if mode in (PaperMode.FULL_10_6_6, PaperMode.MIX_SIM_REAL, PaperMode.BUNDLE_3_PAPERS):
         slots: list[ExamSlot] = []
 
         if has_math and has_linalg and has_prob:
@@ -260,16 +263,31 @@ class PaperEngine:
 
         for (qtype, cat), group_slots in slot_groups.items():
             needed = len(group_slots)
+            # 题型分池：本卷型可让"选择/填空"与"解答"来自不同题库（模拟 vs 真题）
+            type_source = request.pool_by_type.get(qtype) if request.pool_by_type else None
+            if type_source is not None:
+                type_pool = self._filter_pool(
+                    source_questions=type_source,
+                    target_chapters=target_chapters,
+                    tag_filter=request.tag_filter,
+                    difficulty_weights=request.difficulty_weights,
+                )
+            else:
+                type_pool = base_pool
             cat_pool = [
-                q for q in base_pool
+                q for q in type_pool
                 if q.question_type == qtype
                 and q.category == cat
                 and q.id not in globally_selected_ids
             ]
 
             if len(cat_pool) < needed and request.tag_filter != "全部":
+                fallback_source = (
+                    type_source if type_source is not None
+                    else (request.candidate_question_pool or self.all_questions)
+                )
                 fallback_pool = [
-                    q for q in (request.candidate_question_pool or self.all_questions)
+                    q for q in fallback_source
                     if q.chapter in target_chapters
                     and q.question_type == qtype
                     and q.category == cat

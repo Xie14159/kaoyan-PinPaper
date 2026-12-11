@@ -44,6 +44,8 @@ class PaperMode(str, Enum):
     BUNDLE_3_PAPERS = "3卷全章节覆盖套餐"
     CUSTOM = "自由自定义配比"
     WRONG_NOTEBOOK = "错题本定向巩固"
+    # 选填取自模拟题库、解答取自历年真题；只出无答案卷面（用户自带纸质/电子答案）。
+    MIX_SIM_REAL = "模拟选填+真题大题"
 
 
 # 数学一、二、三考纲章节范围映射
@@ -129,6 +131,8 @@ class QuestionItem:
     stem: str = ""
     stem_img: str = ""  # 原卷题干裁图的静态 URL(app/static/...);非空时页面优先渲染图片
     stem_img_path: str = ""  # 同一张图的绝对文件路径;PDF 导出读字节用
+    stem_figure: str = ""  # 题干正文下方的插图 URL(文字题干保留);用于"如图"但只有局部图的真题
+    stem_figure_path: str = ""  # 插图的绝对文件路径;PDF 导出读字节用
     options: list[str] = field(default_factory=list)
     answer: str = ""
     solution: str = ""

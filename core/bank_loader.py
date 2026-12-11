@@ -331,6 +331,29 @@ class BankLoader:
                         _si_url = f"app/static/{_si_rel.lstrip('/')}?v={_ver}"
                     else:
                         logger.warning("题干图片缺失，退回文字题干: %s (题目 %s)", _cand, zt.get("id"))
+                # 题干插图:与 stem_img 的"整题裁图"不同，文字题干与选项照常渲染，
+                # 只在题干下方追加一张局部图(曲线图/几何示意图)。
+                _sf_rel = (zt.get("stem_figure") or "").strip().replace("\\", "/")
+                _sf_url = ""
+                _sf_path = ""
+                if _sf_rel:
+                    _root = Path(__file__).resolve().parent.parent
+                    _cand = (_root / "static" / _sf_rel) if not Path(_sf_rel).is_absolute() else Path(_sf_rel)
+                    if _cand.exists():
+                        _sf_path = str(_cand)
+                        _ver = int(_cand.stat().st_mtime)
+                        _sf_url = f"app/static/{_sf_rel.lstrip('/')}?v={_ver}"
+                    else:
+                        logger.warning("题干插图缺失，仅印文字: %s (题目 %s)", _cand, zt.get("id"))
+                # stem_img 是整题裁图，本身已包含题干/图形；两者同时配置时按整题裁图优先，
+                # 避免同一题既贴整图又贴局部图，导致 PDF 重复出图。
+                if _si_url and _sf_rel:
+                    logger.warning(
+                        "题目同时配置 stem_img 与 stem_figure，按整题裁图优先，忽略局部图: %s",
+                        zt.get("id"),
+                    )
+                    _sf_url = ""
+                    _sf_path = ""
                 # 难度读 metadata(大模型逐题判的 基础/综合;缺则综合兜底)
                 _dstr = zt.get("difficulty") or ""
                 _diff = DifficultyLevel.BASIC if "基础" in _dstr else (
@@ -347,6 +370,8 @@ class BankLoader:
                     stem=zt.get("stem") or "",
                     stem_img=_si_url,
                     stem_img_path=_si_path,
+                    stem_figure=_sf_url,
+                    stem_figure_path=_sf_path,
                     options=zt.get("options") or [],
                     answer=zt.get("answer") or "",
                     solution=zt.get("solution") or "",
